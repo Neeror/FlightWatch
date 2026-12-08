@@ -35,3 +35,14 @@ test('initials tie is resolved by the nearest known point', () => {
 test('a wrong region still falls back to the national catalog', () => {
   assert.equal(findLocation('Київ', 'Сумська область', entries).ok, true);
 });
+
+test('великі міста мають пріоритет над однойменними селами', async () => {
+  const { findLocation } = await import('../gazetteer.mjs');
+  const z = findLocation('Запоріжжя', 'Запорізька область');
+  assert.equal(z.matchedName, 'Запоріжжя');
+  assert.ok(Math.abs(z.coordinates.lat - 47.84) < 0.05 && Math.abs(z.coordinates.lon - 35.14) < 0.05);
+  assert.equal(findLocation('Красноград', null).matchedName, 'Берестин');
+  assert.equal(findLocation('Лозову', 'Харківська область').matchedName, 'Лозова');
+  // назва для мапи без «(район, громада)»
+  assert.ok(!/[()]/.test(findLocation('Михайло-Лукашеве', 'Запорізька область').matchedName));
+});

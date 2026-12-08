@@ -215,3 +215,19 @@ test('новий курс стартує з розрахункової пози�
   result = processIngest(result.state, post(3, [{ type: 'БпЛА', mode: 'course', target_id: id, destination_coordinates: { lat: 51, lon: 30.2 } }]), T + 20 * 60_000);
   assert.ok(haversineKm(result.state.markers[id].position, expected) < 0.01);
 });
+
+test('«Впав» у відповідь на повідомлення гасить ціль з того повідомлення', () => {
+  let result = processIngest(createState(), post(10, [{ type: 'КАБ', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм' }]), T);
+  result = processIngest(result.state, post(11, [{ type: 'БпЛА', mode: 'course', destination_coordinates: { lat: 49.59, lon: 34.55 }, target_point: 'Полтава' }]), T + 1_000);
+  result = processIngest(result.state, post(12, [{ type: 'unknown', mode: 'clear', is_cancelled: true }], { replyTo: 10 }), T + 2_000);
+  assert.deepEqual(Object.values(result.state.markers).map((m) => m.targetPoint), ['Полтава']);
+});
+
+test('«Впав» без місця гасить єдину свіжу ціль каналу, а якщо їх кілька — нічого', () => {
+  let result = processIngest(createState(), post(1, [{ type: 'КАБ', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм' }]), T);
+  const one = processIngest(result.state, post(2, [{ type: 'unknown', mode: 'clear', is_cancelled: true, status: 'down' }]), T + 1_000);
+  assert.equal(Object.keys(one.state.markers).length, 0);
+  result = processIngest(result.state, post(3, [{ type: 'БпЛА', mode: 'course', destination_coordinates: { lat: 49.59, lon: 34.55 }, target_point: 'Полтава' }]), T + 1_000);
+  const two = processIngest(result.state, post(4, [{ type: 'unknown', mode: 'clear', is_cancelled: true, status: 'down' }]), T + 2_000);
+  assert.equal(Object.keys(two.state.markers).length, 2);
+});

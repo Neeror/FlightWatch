@@ -1,4 +1,5 @@
 import { cities } from '../public/data/locations.js';
+import { MAJOR_CITIES } from './major-cities.mjs';
 
 // Keep this list in the same order as the exported `cities` groups in locations.js.
 // The length assertion below makes a silent group reorder/addition fail at startup.
@@ -119,7 +120,9 @@ function scopedEntries(entries, region, district, community) {
 function result(entry, method, score = null) {
   const [lat, lon] = entry.coords || [];
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
-  return { ok: true, entry, coordinates: { lat, lon }, matchedName: entry.name, method, score };
+  // На мапу йде чиста назва, без «(район, громада)» з довідника.
+  const clean = String(entry.name || '').replace(/\s*\(.*$/, '').trim() || entry.name;
+  return { ok: true, entry, coordinates: { lat, lon }, matchedName: clean, method, score };
 }
 
 function failure(reason, name, variants = []) { return { ok: false, reason, name, variants }; }
@@ -148,9 +151,24 @@ function nearestMatch(matches, near) {
   return null;
 }
 
+const MAJOR_INDEX = MAJOR_CITIES.map((city) => ({
+  city,
+  keys: new Set([city.name, ...city.aliases].flatMap((n) => stemVariants(n))),
+}));
+function majorCity(query) {
+  if (query.district) return null; // явно вказано район — це не обласний центр
+  const stems = stemVariants(query.base);
+  const hit = MAJOR_INDEX.find((item) => stems.some((stem) => item.keys.has(stem)));
+  return hit ? { ...hit.city, ...parseName(hit.city.name) } : null;
+}
+
 export function findLocation(name, region, entries = GAZETTEER, context = {}) {
   const query = parseName(name);
   if (!query.base) return failure('empty-name', name);
+  if (entries === GAZETTEER) {
+    const major = majorCity(query);
+    if (major) return result(major, 'major-city');
+  }
   const preparedEntries = entries.map((entry) => entry.base ? entry : ({ ...entry, ...parseName(entry.name) }));
   let pool = scopedEntries(preparedEntries, region, context.district || query.district, context.community || query.community);
   // Невідома або хибно вказана область не повинна ховати реальне місто.

@@ -74,7 +74,19 @@ function compactMessages(messages) {
   }));
 }
 
-function buildPrompt(payload) {
+const MAP_RULES = [
+  "КАРТИНКИ",
+  "До повідомлення додано зображення. Якщо це карта або схема з цілями:",
+  "• кожна іконка (або група іконок) цілі — окремий target; count = кількість іконок у групі;",
+  "• location_name — найближчий ПІДПИСАНИЙ на карті населений пункт біля іконки (беремо підпис з карти, не вигадуємо);",
+  "• стрілка/пунктир від цілі — курс: course_deg = напрямок стрілки (0=північ, 90=схід); target_point — населений пункт, у який упирається стрілка, якщо він підписаний;",
+  "• mode=\"over\", якщо видно місце цілі; mode=\"course\", якщо видно лише напрямок на місто;",
+  "• тип — за формою іконки або легендою (дрон-трикутник = «Ударний БпЛА», ракета = «Крилата ракета» тощо);",
+  "• не дублюй ціль, якщо вона вже є в тексті повідомлення або серед активних цілей — тоді поверни її target_id.",
+  "Якщо зображення — не карта з цілями (фото, реклама, скріншот тривог), не бери з нього targets.",
+].join("\n");
+
+function buildPrompt(payload, hasImages = false) {
   const now = new Date(payload.date ? Number(payload.date) * 1000 : Date.now());
   const hints = payload.regionHints || {};
   const previous = compactMarkers(payload.previousMarkers);
@@ -93,9 +105,12 @@ function buildPrompt(payload) {
     payload.parentText ? `Це відповідь на повідомлення: ${String(payload.parentText).slice(0, 600)}` : "",
 
     "ПРАВИЛА РОЗБОРУ",
-    "1. «над X», «у X», «в X», «на X» без слова курсу — ціль ЗАРАЗ над/у X: mode=\"over\", location_name=X.",
-    "2. «курс на X», «летить на X», «у напрямку X», «рухається до X», «прямує на X» — X це точка призначення: mode=\"course\", target_point=X. location_name — останнє відоме місце цілі з previous_markers, якщо воно є; НЕ підставляй X у location_name.",
-    "3. Якщо в повідомленні кілька рядків/областей/цілей — окремий target для кожного.",
+    "1. «над X», «у X», «в X», «в районі X», «біля X», «повз X» — ціль ЗАРАЗ там: mode=\"over\", location_name=X.",
+    "2. «на X», «курсом на X», «летить на X», «у напрямку X», «рухається до X», «прямує на X», «далі на X» — X це точка призначення: mode=\"course\", target_point=X. Моніторингові канали «на X» майже завжди пишуть саме про курс. location_name — останнє відоме місце цілі з previous_markers, якщо воно є; НЕ підставляй X у location_name.",
+    "2а. «з X на Y», «від X курсом на Y» — mode=\"over\", location_name=X, target_point=Y.",
+    "2б. «на А/Б» — ОДНА ціль (група) з target_point=А; Б додай у route. Не розбивай на кілька targets.",
+    "3. Кілька рядків/областей з різними цілями — окремий target для кожного рядка. Кількість («2 БпЛА», «група з 3») — це count, а не кілька targets.",
+    "3а. «+1», «ще 1», «плюс» — нова ціль поруч із попередньою того ж каналу (target_id=null), той самий курс, якщо інший не вказано.",
     "4. Знайди, до якої активної цілі належить оновлення, і поверни її id у target_id. Якщо це нова ціль — target_id=null. Не прив'язуй повідомлення до цілі іншого типу або далекої області.",
     "5. Скорочення розшифровуй за орієнтирами регіону: «М. Л» = Михайло-Лукашеве, «В. Л.» = Великий Луг тощо. Якщо назва неоднозначна — постав найімовірнішу й познач у uncertainties.",
     "6. course_deg — азимут у градусах (0=північ, 90=схід), якщо напрямок задано сторонами світу або його можна порахувати від останньої позиції до target_point. Інакше null.",
@@ -107,7 +122,9 @@ function buildPrompt(payload) {
 
     "ФОРМАТ ВІДПОВІДІ",
     `{"summary":"коротко","targets":[{"target_id":null,"type":"Ударний БпЛА","count":1,"mode":"over|course|clear|unknown","location_name":"поточне місце або null","from_location":"звідки, якщо сказано, або null","target_point":"куди летить, або null","route":["проміжна 1"],"region":"область/район або null","direction":"текстом або null","course_deg":null,"speed_kmh":null,"is_cancelled":false,"status":"moving|clear|hit|down|explosion|unknown","confidence":0.0,"evidence":"уривок"}],"assessment":true,"uncertainties":["..."]}`,
-    "Не повертай coordinates. Назви — в називному відмінку, без прийменників.",
+    "Не повертай coordinates. Назви — лише назва населеного пункту в називному відмінку (без прийменників, району, громади, скісних рисок і дужок): «Запоріжжя», а не «Запоріжжя(…)».",
+
+    hasImages ? MAP_RULES : "",
 
     "ПОВІДОМЛЕННЯ",
     String(payload.text || "[тексту немає]"),
@@ -117,8 +134,7 @@ function buildPrompt(payload) {
 export async function analyzeMessage(payload) {
   if (!enabled || !apiKey) return null;
 
-  const content = [{ type: "text", text: buildPrompt(payload) }];
-
+  const images = [];
   for (const item of payload.media || []) {
     if (!item.path || item.status === "queued") continue;
     const absolutePath = path.resolve(__dirname, item.path);
@@ -127,8 +143,10 @@ export async function analyzeMessage(payload) {
     if (!mime) continue;
     if (fs.statSync(absolutePath).size > 8 * 1024 * 1024) continue;
     const base64 = fs.readFileSync(absolutePath).toString("base64");
-    content.push({ type: "image_url", image_url: { url: `data:${mime};base64,${base64}`, detail: "original" } });
+    images.push({ type: "image_url", image_url: { url: `data:${mime};base64,${base64}`, detail: "high" } });
+    if (images.length >= 4) break;
   }
+  const content = [{ type: "text", text: buildPrompt(payload, images.length > 0) }, ...images];
 
   const call = async (extraInstruction = null) => {
     const controller = new AbortController();

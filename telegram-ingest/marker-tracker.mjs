@@ -141,6 +141,19 @@ function clampSpeed(marker, value) {
 function defaultSpeed(marker) { return DEFAULT_SPEED[typeKey(marker)] ?? DEFAULT_SPEED.other; }
 
 function event(type, marker) { return { type, marker: structuredClone(marker) }; }
+
+/** Повідомлення, з яких зібрана ціль: щоб відповідь «Впав💥» знайшла саме її. */
+function noteMessage(marker, payload) {
+  if (payload?.id == null) return;
+  const ref = `${payload.channelId ?? ''}:${payload.id}`;
+  marker.messages = [...(marker.messages || []).filter((m) => m !== ref), ref].slice(-12);
+}
+function markersForReply(state, payload) {
+  const parent = payload?.replyTo ?? payload?.parentId;
+  if (parent == null) return [];
+  const ref = `${payload.channelId ?? ''}:${parent}`;
+  return Object.values(state.markers).filter((m) => (m.messages || []).includes(ref));
+}
 function nextAlarm(state, now) {
   const times = Object.values(state.markers).flatMap((m) => {
     const c = staleConfig(m);
@@ -148,6 +161,12 @@ function nextAlarm(state, now) {
     return [seen + c.lostAfterMs, seen + c.deleteAfterMs];
   }).filter((n) => n > now);
   return times.length ? Math.min(...times) : null;
+}
+
+const AVIATION = /авіаці|авиаци|літак|самол[её]т|винищувач|бомбардувальник|(?<![\p{L}])(ту-?(95|22|160)|міг-?\d|су-?\d|іл-?76|il-?76|а-?50|a-?50)|aircraft/iu;
+export function isAviation(target) {
+  const type = String(target?.type ?? target?.category ?? '');
+  return AVIATION.test(type) && !/каб|бомба|ракет|бпла|дрон/i.test(type);
 }
 
 export function createState() { return { markers: {}, seenSources: {}, nextId: 1 }; }
@@ -361,6 +380,8 @@ export function processIngest(inputState, payload, now = Date.now()) {
   for (const [key, value] of Object.entries(state.seenSources)) if (value < now - TRACKER_CONFIG.dedupeWindowMs * 4) delete state.seenSources[key];
 
   for (const target of targets) {
+    // Авіацію (тактичну/стратегічну) на мапі не показуємо.
+    if (isAviation(target)) { logs.push(`aviation skipped: ${source}`); continue; }
     const targetId = candidateId(payload, target);
     const byId = targetId ? state.markers[targetId] : null;
     const rawMode = String(target.mode || '').toLowerCase();
@@ -372,10 +393,19 @@ export function processIngest(inputState, payload, now = Date.now()) {
     if (isClearStatus(target)) {
       const ids = new Set();
       if (byId) ids.add(byId.id);
+      // «Впав💥» у відповідь на повідомлення — гасимо ціль, створену тим повідомленням.
+      if (!ids.size) for (const marker of markersForReply(state, payload)) ids.add(marker.id);
       if (!ids.size) {
         for (const marker of Object.values(state.markers)) {
           if (cancellationMatches(marker, target, payload)) ids.add(marker.id);
         }
+      }
+      const downStatus = /^(down|hit|explosion)$|впав|збит|знищ|вибух|мінус/i.test(String(target?.status || ''));
+      if (!ids.size && downStatus && !targetText(target) && !(target?.region || payload?.region)) {
+        // Ні місця, ні області, ні відповіді: якщо в каналі лише одна свіжа ціль — це вона.
+        const recent = Object.values(state.markers).filter((m) => String(m.channelId ?? '') === String(payload.channelId ?? '')
+          && at - m.lastSeenAt <= 15 * 60_000);
+        if (recent.length === 1) ids.add(recent[0].id);
       }
       for (const id of ids) {
         delete state.markers[id];
@@ -404,6 +434,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
         marker.destination = { ...destination, label: target.target_point || target.targetPoint || null };
         marker.bearing = initialBearing(start, destination);
         marker.speedKmh = clampSpeed(marker, Number(explicitSpeed) || defaultSpeed(marker));
+        noteMessage(marker, payload);
         events.push(event('marker:create', marker));
         continue;
       }
@@ -427,6 +458,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
       marker.targetPoint = target.target_point || target.targetPoint || marker.targetPoint;
       marker.directionText = target.direction || marker.directionText;
       marker.count = Math.max(marker.count || 1, parseCount(target.count));
+      noteMessage(marker, payload);
       events.push(event('marker:update', marker));
       continue;
     }
@@ -437,6 +469,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
     if (!marker) {
       marker = ensureMarker(state, payload, target, position, at);
       applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing);
+      noteMessage(marker, payload);
       events.push(event('marker:create', marker));
     } else {
       const last = marker.history?.at(-1);
@@ -446,6 +479,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
         continue;
       }
       applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing);
+      noteMessage(marker, payload);
       events.push(event('marker:update', marker));
     }
 

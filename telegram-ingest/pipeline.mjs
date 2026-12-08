@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { analyzeMessage, isAiEnabled } from "./ai-processor.mjs";
+import { looksLikeInfoPost } from "./info-filter.mjs";
 import { resolveTargetSmart, regionHints } from "./geo-search.mjs";
 import { resolveTargets } from "./resolve-targets.mjs";
 
@@ -144,6 +145,11 @@ let aiActive = 0;
 
 function queueAi(payload) {
   if (!isAiEnabled()) return;
+  if (looksLikeInfoPost(payload)) {
+    console.log(`[ai] інфо-пост, пропущено: ${payload.chatRef}/${payload.id}`);
+    onResult?.(payload, [], { info: true, summary: 'prefilter', targets: [], maps: [] });
+    return;
+  }
   aiQueue.push(payload);
   if (aiQueue.length > AI_QUEUE_MAX) {
     const dropped = aiQueue.splice(0, aiQueue.length - AI_QUEUE_MAX);
@@ -186,6 +192,11 @@ function pumpAiQueue() {
         regionHints: hints,
       });
       if (!analysis) { onResult?.(payload, [], null); return; }
+      if (analysis.info && !analysis.targets.length) {
+        console.log(`[ai] інфо-пост: ${payload.chatRef}/${payload.id}`);
+        onResult?.(payload, [], analysis);
+        return;
+      }
 
       const aiLine = JSON.stringify({ ...payload, ai: analysis, aiProcessedAt: new Date().toISOString() });
       fs.appendFileSync(aiLogFile, aiLine + "\n", "utf8");

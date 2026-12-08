@@ -5,6 +5,8 @@ import {
 } from '../marker-tracker.mjs';
 
 const T = 1_000_000;
+/** Видимі цілі: видалені ще 10 хв лежать у стані зі status 'deleted'. */
+const alive = (state) => Object.fromEntries(Object.entries(state.markers).filter(([, m]) => m.status !== 'deleted'));
 const uav = (extra = {}) => ({ type: 'БпЛА', mode: 'over', coordinates: { lat: 50, lon: 30 }, location_name: 'Київ', region: 'Київська область', ...extra });
 const post = (id, targets, extra = {}) => ({ channelId: 'a', id, kind: 'alert', ai: { targets }, ...extra });
 
@@ -22,7 +24,7 @@ test('creates a marker from an over fix and keeps the reported position', () => 
 
 test('does not create a marker without coordinates', () => {
   const result = processIngest(createState(), post(1, [{ type: 'БпЛА', mode: 'unknown', location_name: 'Бориспіль' }]), T);
-  assert.equal(Object.keys(result.state.markers).length, 0);
+  assert.equal(Object.keys(alive(result.state)).length, 0);
   assert.match(result.logs[0], /without explicit coordinates/);
 });
 
@@ -56,7 +58,7 @@ test('same course from another channel updates the existing marker', () => {
   const dest = { lat: 49.59, lon: 34.55 };
   let result = processIngest(createState(), post(1, [{ type: 'БпЛА', mode: 'course', destination_coordinates: dest, target_point: 'Полтава' }]), T);
   result = processIngest(result.state, post(2, [{ type: 'БпЛА', mode: 'course', destination_coordinates: { lat: 49.6, lon: 34.56 }, target_point: 'Полтава' }], { channelId: 'b' }), T + 60_000);
-  assert.equal(Object.keys(result.state.markers).length, 1);
+  assert.equal(Object.keys(alive(result.state)).length, 1);
   assert.equal(result.events[0].type, 'marker:update');
 });
 
@@ -139,8 +141,8 @@ test('clean report by target id deletes only that target', () => {
   ]), T);
   const [first, second] = result.events.map((e) => e.marker.id);
   result = processIngest(result.state, post(2, [{ type: 'БпЛА', status: 'чисто', target_id: first }]), T + 1_000);
-  assert.equal(result.state.markers[first], undefined);
-  assert.ok(result.state.markers[second]);
+  assert.equal(alive(result.state)[first], undefined);
+  assert.ok(alive(result.state)[second]);
 });
 
 test('clean report by area removes matching targets only', () => {
@@ -149,14 +151,14 @@ test('clean report by area removes matching targets only', () => {
     { type: 'БпЛА', mode: 'over', coordinates: { lat: 49, lon: 31 }, region: 'Черкаська область', location_name: 'Черкаси' },
   ]), T);
   result = processIngest(result.state, post(2, [{ type: 'БпЛА', status: 'чисто', region: 'Київська область', location_name: 'Київ' }]), T + 1_000);
-  assert.equal(Object.keys(result.state.markers).length, 1);
-  assert.equal(Object.values(result.state.markers)[0].region, 'Черкаська область');
+  assert.equal(Object.keys(alive(result.state)).length, 1);
+  assert.equal(Object.values(alive(result.state))[0].region, 'Черкаська область');
 });
 
 test('cancellation without matching area removes nothing', () => {
   const result = processIngest(createState(), post(1, [uav()]), T);
   const again = processIngest(result.state, post(2, [{ type: 'БпЛА', status: 'чисто' }]), T + 1_000);
-  assert.equal(Object.keys(again.state.markers).length, 1);
+  assert.equal(Object.keys(alive(again.state)).length, 1);
   assert.match(again.logs[0], /matched nothing/);
 });
 
@@ -172,9 +174,9 @@ test('serialized marker carries a position, bearing and server time for the clie
 test('відбій для одного міста не гасить інші цілі області', () => {
   let result = processIngest(createState(), post(1, [uav({ location_name: 'Бровари', coordinates: { lat: 50.51, lon: 30.79 } })]), T);
   result = processIngest(result.state, post(2, [uav({ location_name: 'Біла Церква', coordinates: { lat: 49.8, lon: 30.1 } })]), T + 1_000);
-  assert.equal(Object.keys(result.state.markers).length, 2);
+  assert.equal(Object.keys(alive(result.state)).length, 2);
   result = processIngest(result.state, post(3, [{ type: 'БпЛА', mode: 'clear', is_cancelled: true, location_name: 'Бровари', region: 'Київська область' }]), T + 2_000);
-  const left = Object.values(result.state.markers).map((m) => m.location);
+  const left = Object.values(alive(result.state)).map((m) => m.location);
   assert.deepEqual(left, ['Біла Церква']);
 });
 
@@ -182,7 +184,7 @@ test('відбій по області без міста гасить лише �
   let result = processIngest(createState(), post(1, [uav()]), T);
   result = processIngest(result.state, post(2, [uav({ location_name: 'Суми', region: 'Сумська область', coordinates: { lat: 50.9, lon: 34.8 } })]), T + 1_000);
   result = processIngest(result.state, post(3, [{ type: 'БпЛА', mode: 'clear', is_cancelled: true, region: 'Київська область' }]), T + 2_000);
-  assert.deepEqual(Object.values(result.state.markers).map((m) => m.location), ['Суми']);
+  assert.deepEqual(Object.values(alive(result.state)).map((m) => m.location), ['Суми']);
 });
 
 test('час фіксу береться з повідомлення, а не з моменту обробки', () => {
@@ -220,14 +222,110 @@ test('«Впав» у відповідь на повідомлення гаси�
   let result = processIngest(createState(), post(10, [{ type: 'КАБ', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм' }]), T);
   result = processIngest(result.state, post(11, [{ type: 'БпЛА', mode: 'course', destination_coordinates: { lat: 49.59, lon: 34.55 }, target_point: 'Полтава' }]), T + 1_000);
   result = processIngest(result.state, post(12, [{ type: 'unknown', mode: 'clear', is_cancelled: true }], { replyTo: 10 }), T + 2_000);
-  assert.deepEqual(Object.values(result.state.markers).map((m) => m.targetPoint), ['Полтава']);
+  assert.deepEqual(Object.values(alive(result.state)).map((m) => m.targetPoint), ['Полтава']);
 });
 
 test('«Впав» без місця гасить єдину свіжу ціль каналу, а якщо їх кілька — нічого', () => {
   let result = processIngest(createState(), post(1, [{ type: 'КАБ', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм' }]), T);
   const one = processIngest(result.state, post(2, [{ type: 'unknown', mode: 'clear', is_cancelled: true, status: 'down' }]), T + 1_000);
-  assert.equal(Object.keys(one.state.markers).length, 0);
+  assert.equal(Object.keys(alive(one.state)).length, 0);
   result = processIngest(result.state, post(3, [{ type: 'БпЛА', mode: 'course', destination_coordinates: { lat: 49.59, lon: 34.55 }, target_point: 'Полтава' }]), T + 1_000);
   const two = processIngest(result.state, post(4, [{ type: 'unknown', mode: 'clear', is_cancelled: true, status: 'down' }]), T + 2_000);
-  assert.equal(Object.keys(two.state.markers).length, 2);
+  assert.equal(Object.keys(alive(two.state)).length, 2);
+});
+
+test('видалена ціль 10 хв лежить у стані невидимою, потім зникає остаточно', () => {
+  let result = processIngest(createState(), post(1, [uav()]), T);
+  const id = Object.keys(result.state.markers)[0];
+  result = processIngest(result.state, post(2, [{ type: 'БпЛА', mode: 'clear', status: 'down', target_id: id }]), T + 1_000);
+  assert.equal(result.state.markers[id].status, 'deleted');
+  assert.equal(result.state.markers[id].deletedReason, 'cancelled');
+  assert.equal(serializeMarkers(result.state, T + 2_000).length, 0);
+  assert.ok(result.events.some((e) => e.type === 'marker:delete' && e.id === id));
+  assert.equal(result.nextAlarmAt, T + 1_000 + 10 * 60_000);
+  let alarm = processAlarm(result.state, T + 5 * 60_000);
+  assert.ok(alarm.state.markers[id]);
+  alarm = processAlarm(alarm.state, T + 1_000 + 10 * 60_000);
+  assert.equal(alarm.state.markers[id], undefined);
+});
+
+test('збита ціль не воскресає за id, зникла за часом — відроджується', () => {
+  let result = processIngest(createState(), post(1, [uav()]), T);
+  const id = Object.keys(result.state.markers)[0];
+  // зникла за часом
+  const timedOut = processAlarm(result.state, T + 26 * 60_000);
+  assert.equal(timedOut.state.markers[id].deletedReason, 'timeout');
+  const back = processIngest(timedOut.state, post(2, [uav({ target_id: id, coordinates: { lat: 50.05, lon: 30.05 } })]), T + 27 * 60_000);
+  assert.equal(back.state.markers[id].status, 'active');
+  assert.equal(serializeMarkers(back.state, T + 27 * 60_000).length, 1);
+  // збита
+  result = processIngest(result.state, post(3, [{ type: 'БпЛА', mode: 'clear', status: 'down', target_id: id }]), T + 1_000);
+  const again = processIngest(result.state, post(4, [uav({ target_id: id, coordinates: { lat: 50.05, lon: 30.05 } })]), T + 60_000);
+  assert.equal(again.state.markers[id].status, 'deleted');
+  assert.equal(serializeMarkers(again.state, T + 60_000).length, 1); // нова ціль замість старої
+});
+
+test('серія «курсом на X» → «курсом на Y» одного каналу — одна ціль, що повертає', () => {
+  const course = (id, name, lat, lon) => post(id, [{ type: 'БпЛА', mode: 'course', region: 'Рівненська область', target_point: name, destination_coordinates: { lat, lon } }]);
+  let result = processIngest(createState(), course(1, 'Забороль', 50.66, 26.17), T);
+  assert.equal(Object.keys(alive(result.state)).length, 1);
+  const id = Object.keys(result.state.markers)[0];
+  result = processIngest(result.state, course(2, 'Великий Житин', 50.68, 26.28), T + 4 * 60_000);
+  result = processIngest(result.state, course(3, 'Шпанів', 50.65, 26.33), T + 8 * 60_000);
+  assert.equal(Object.keys(alive(result.state)).length, 1);
+  const m = result.state.markers[id];
+  assert.equal(m.destination.label, 'Шпанів');
+  // позиція підтягнута до попередньої точки (Великий Житин)
+  assert.ok(haversineKm(m.position, { lat: 50.68, lon: 26.28 }) < 1);
+  assert.ok(m.speedKmh >= 120 && m.speedKmh <= 220);
+});
+
+test('два рядки одного поста з близькими курсами — дві цілі; інший канал — не ланцюг', () => {
+  const t = (name, lat, lon) => ({ type: 'БпЛА', mode: 'course', region: 'Рівненська область', target_point: name, destination_coordinates: { lat, lon } });
+  let result = processIngest(createState(), post(1, [t('Забороль', 50.66, 26.17), t('Шпанів', 50.65, 26.33)]), T);
+  assert.equal(Object.keys(alive(result.state)).length, 2);
+  result = processIngest(createState(), post(1, [t('Забороль', 50.66, 26.17)]), T);
+  result = processIngest(result.state, { ...post(2, [t('Дубно', 50.417, 25.734)]), channelId: 'b' }, T + 60_000);
+  assert.equal(Object.keys(alive(result.state)).length, 2);
+});
+
+test('шлях «на А, далі Б»: після А ціль повертає на Б', () => {
+  const result = processIngest(createState(), post(1, [uav({
+    coordinates: { lat: 50, lon: 30 }, target_point: 'А', destination_coordinates: { lat: 50, lon: 30.5 },
+    waypoints_coordinates: [{ lat: 50.5, lon: 30.5 }], speed_kmh: 180,
+  })]), T);
+  const m = Object.values(result.state.markers)[0];
+  const legA = haversineKm({ lat: 50, lon: 30 }, { lat: 50, lon: 30.5 });
+  const later = positionAt(m, T + ((legA + 20) / 180) * 3_600_000);
+  assert.ok(later.lat > 50.1, 'ціль пішла на північ до Б');
+  assert.ok(Math.abs(later.lon - 30.5) < 0.02);
+  const [s] = serializeMarkers(result.state, T + ((legA + 20) / 180) * 3_600_000);
+  assert.equal(s.path.length, 1);
+  assert.ok(Math.abs(s.bearing) < 5 || Math.abs(s.bearing - 360) < 5);
+});
+
+test('неможливий стрибок за id — окрема ціль', () => {
+  let result = processIngest(createState(), post(1, [uav()]), T);
+  const id = Object.keys(result.state.markers)[0];
+  result = processIngest(result.state, post(2, [uav({ target_id: id, location_name: 'Харків', coordinates: { lat: 49.99, lon: 36.23 } })]), T + 5 * 60_000);
+  assert.equal(Object.keys(alive(result.state)).length, 2);
+  assert.deepEqual(result.state.markers[id].position, { lat: 50, lon: 30 });
+});
+
+test('карта з 12 близькими шахедами — 12 цілей; наступна карта оновлює кожну', () => {
+  const icons = (shift) => Array.from({ length: 12 }, (_, i) => uav({ location_name: null, coordinates: { lat: 47.2 + (i % 4) * 0.04 + shift, lon: 33.4 + Math.floor(i / 4) * 0.1 }, position_source: 'map' }));
+  let result = processIngest(createState(), post(1, icons(0)), T);
+  assert.equal(Object.keys(alive(result.state)).length, 12);
+  result = processIngest(result.state, post(2, icons(0.02)), T + 5 * 60_000);
+  assert.equal(Object.keys(alive(result.state)).length, 12);
+});
+
+test('шум позиції з карти не дає швидкості й курсу', () => {
+  const icon = (lat, lon) => uav({ location_name: null, coordinates: { lat, lon }, position_source: 'map', position_error_km: 12 });
+  let result = processIngest(createState(), post(1, [icon(47.2, 33.4)]), T);
+  const id = Object.keys(result.state.markers)[0];
+  const before = result.state.markers[id].speedKmh;
+  result = processIngest(result.state, post(2, [icon(47.25, 33.45)]), T + 60_000); // ~7 км за хвилину — шум
+  assert.equal(result.state.markers[id].speedKmh, before);
+  assert.equal(result.state.markers[id].bearing, null);
 });

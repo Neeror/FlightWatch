@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import { findLocation } from './gazetteer.mjs';
 import { georeference, imageSize, bearingDeg, validXY } from './map-georef.mjs';
-import { directionPoint } from './directions.mjs';
+import { directionPoint, canonicalRegion } from './directions.mjs';
 
 const R = 6371;
 const toRad = (n) => n * Math.PI / 180;
@@ -53,6 +53,46 @@ function pickPrevious(context, target) {
   return null;
 }
 
+/** Усі можливі координати підпису: з областю каналу, по країні, і варіанти неоднозначної назви. */
+function refCandidates(name, region, locate) {
+  const out = [];
+  const push = (lat, lon) => {
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return;
+    if (!out.some((c) => distanceKm(c, { lat, lon }) < 3)) out.push({ lat, lon });
+  };
+  for (const found of [locate(name, region), region ? locate(name, null) : null]) {
+    if (!found) continue;
+    if (found.ok) push(found.coordinates.lat, found.coordinates.lon);
+    else for (const v of (found.variants || []).slice(0, 8)) push(v.coords?.[0], v.coords?.[1]);
+  }
+  return out;
+}
+
+/**
+ * Карта часто охоплює кілька областей, тож область каналу не мусить вирішувати, яке
+ * з однойменних сіл мається на увазі. Спершу прив'язка за однозначними підписами,
+ * потім неоднозначні беремо ті, що лягають на цю прив'язку.
+ */
+function georefWithCandidates(rawRefs, size, region, locate) {
+  const refs = rawRefs.filter((r) => r?.name && validXY(r)).map((r) => ({ ...r, cands: refCandidates(r.name, region, locate) }))
+    .filter((r) => r.cands.length);
+  const unique = refs.filter((r) => r.cands.length === 1).map((r) => ({ ...r, ...r.cands[0] }));
+  let fit = unique.length >= 3 ? georeference(unique, size) : { ok: false };
+  if (fit.ok && refs.length > unique.length) {
+    const tol = Math.max(25, 3 * fit.errorKm);
+    const chosen = refs.map((r) => {
+      if (r.cands.length === 1) return { ...r, ...r.cands[0] };
+      const guess = fit.toLatLon(r);
+      const best = r.cands.map((c) => ({ c, d: distanceKm(c, guess) })).sort((a, b) => a.d - b.d)[0];
+      return best && best.d <= tol ? { ...r, ...best.c } : null;
+    }).filter(Boolean);
+    const refit = georeference(chosen, size);
+    if (refit.ok) fit = refit;
+  }
+  if (!fit.ok) fit = georeference(refs.map((r) => ({ ...r, ...r.cands[0] })), size);
+  return fit;
+}
+
 /** Прив'язка кожної карти з відповіді ШІ: image → georef. */
 export function buildGeorefs(analysis, { region = null, readFile = fs.readFileSync, locate = findLocation } = {}) {
   const out = new Map();
@@ -62,11 +102,9 @@ export function buildGeorefs(analysis, { region = null, readFile = fs.readFileSy
     if (String(map?.kind || 'targets') !== 'targets') { out.set(index, { ok: false, reason: `kind:${map?.kind}` }); continue; }
     let size = null;
     try { if (files[index]) size = imageSize(readFile(files[index])); } catch {}
-    const refs = (map.refs || []).map((ref) => {
-      const found = locate(ref?.name, region);
-      return found?.ok ? { ...ref, lat: found.coordinates.lat, lon: found.coordinates.lon } : null;
-    }).filter(Boolean);
-    out.set(index, georeference(refs, size));
+    const ref = georefWithCandidates(map.refs || [], size, region, locate);
+    if (ref?.ok) ref.aspect = size?.width && size?.height ? size.width / size.height : 1;
+    out.set(index, ref);
   }
   return out;
 }
@@ -77,13 +115,14 @@ export function buildGeorefs(analysis, { region = null, readFile = fs.readFileSy
  */
 export async function resolveTargets(analysis, payload, context, { resolveName, georefs = null, onResolved = null, onUnresolved = null } = {}) {
   const near = context[0]?.position || null;
-  const maps = georefs || buildGeorefs(analysis, { region: payload.region });
+  const maps = georefs || buildGeorefs(analysis, { region: canonicalRegion(payload.region) });
   const out = [];
 
   for (const target of analysis?.targets || []) {
     const previous = pickPrevious(context, target);
     const mode = modeOf(target);
-    const region = target.region || payload.region || previous?.region || null;
+    // «Тернопільщина:», «Рівне:» → офіційна назва області: і для пошуку, і для зіставлення серій.
+    const region = canonicalRegion(target.region || payload.region || previous?.region) || null;
     const cleaned = { ...target, mode, region, target_id: target.target_id || previous?.id || null };
     delete cleaned.coordinates;
     delete cleaned.destination_coordinates;
@@ -102,6 +141,13 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
         mapPos = ref.toLatLon(target.map);
         const head = { x: target.map.head_x, y: target.map.head_y };
         if (validXY(head)) mapHead = ref.toLatLon(head);
+        else if (target.map.heading_img != null && Number.isFinite(Number(target.map.heading_img))) {
+          // Іконка без стрілки: ніс дивиться під кутом h на картинці → крок 2% висоти в цей бік,
+          // переведений у координати з урахуванням повороту карти.
+          const h = Number(target.map.heading_img) * Math.PI / 180;
+          const q = { x: target.map.x + 0.02 * Math.sin(h) / (ref.aspect || 1), y: target.map.y - 0.02 * Math.cos(h) };
+          if (validXY(q)) mapHead = ref.toLatLon(q);
+        }
         mapError = ref.errorKm;
       }
     }
@@ -141,7 +187,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     if (mode === 'course') {
       if (mapPos && !cleaned.coordinates) { cleaned.coordinates = mapPos; cleaned.position_source = 'map'; }
       if (!cleaned.destination_coordinates && !cleaned.coordinates) continue;
-      if (mapPos && mapHead && distanceKm(mapPos, mapHead) > 2 && cleaned.course_deg == null) cleaned.course_deg = Math.round(bearingDeg(mapPos, mapHead));
+      if (mapPos && mapHead && distanceKm(mapPos, mapHead) > 0.5 && cleaned.course_deg == null) cleaned.course_deg = Math.round(bearingDeg(mapPos, mapHead)) % 360;
       out.push(cleaned);
       continue;
     }
@@ -170,8 +216,8 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     }
     if (!placed) continue;
     cleaned.coordinates = placed;
-    if (mapHead && distanceKm(mapPos || placed, mapHead) > 2 && cleaned.course_deg == null) {
-      cleaned.course_deg = Math.round(bearingDeg(mapPos || placed, mapHead));
+    if (mapHead && distanceKm(mapPos || placed, mapHead) > 0.5 && cleaned.course_deg == null) {
+      cleaned.course_deg = Math.round(bearingDeg(mapPos || placed, mapHead)) % 360;
     }
     out.push(cleaned);
   }

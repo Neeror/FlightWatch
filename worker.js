@@ -80,6 +80,14 @@ function validIngestPayload(payload) {
     if (dest && !validPoint(dest)) return false;
     if (Array.isArray(target.route_coordinates) && target.route_coordinates.length > 16) return false;
     if (Array.isArray(target.route_coordinates) && !target.route_coordinates.every(validPoint)) return false;
+    if (target.waypoints_coordinates != null && (!Array.isArray(target.waypoints_coordinates)
+      || target.waypoints_coordinates.length > 8 || !target.waypoints_coordinates.every(validPoint))) return false;
+    // «з Брянщини» — точка напрямку може бути за кордоном, але не деінде на планеті.
+    const from = target.from_coordinates;
+    if (from != null) {
+      const lat = Number(from.lat), lon = Number(from.lon);
+      if (!(lat >= 40 && lat <= 57 && lon >= 18 && lon <= 48)) return false;
+    }
     return true;
   });
 }

@@ -3,6 +3,7 @@
  * Це не точка, а напрямок: сервер ставить ціль на підльоті до міста з цього боку.
  */
 import { normalizeName, regionCentroid } from './gazetteer.mjs';
+import { MAJOR_CITIES } from './major-cities.mjs';
 
 // Точки за межами України (або на кордоні), звідки заходять цілі.
 const FOREIGN = [
@@ -33,6 +34,25 @@ const OBLAST = [
   [/хмельниччин|хмельниччин/, 'Хмельницька область'], [/черкащ/, 'Черкаська область'],
   [/чернівеччин|буковин/, 'Чернівецька область'], [/чернігівщ/, 'Чернігівська область'],
 ];
+
+/**
+ * Назва області з заголовка каналу → офіційна: «Тернопільщина», «Рівне:», «Запорізька обл.» →
+ * «Тернопільська область». Невідоме повертаємо як є.
+ */
+export function canonicalRegion(value) {
+  const raw = String(value ?? '').replace(/[:：]\s*$/u, '').trim();
+  if (!raw) return null;
+  const text = normalizeName(raw);
+  for (const [re, oblast] of OBLAST) if (re.test(text)) return oblast;
+  // «Тернопільська область», «Харківська обл.» — за першим словом офіційної назви
+  const first = text.split(/\s+/)[0];
+  const official = OBLAST.find(([, oblast]) => normalizeName(oblast).split(' ')[0] === first);
+  if (official) return official[1];
+  // заголовок-місто: «Рівне:», «Хмельницький:» — область цього міста
+  const city = MAJOR_CITIES.find((c) => normalizeName(c.name) === text || c.aliases.some((a) => normalizeName(a) === text));
+  if (city?.region) return city.region;
+  return raw;
+}
 
 /** Повертає { lat, lon, label } напрямку заходу або null, якщо це не назва краю. */
 export function directionPoint(name) {

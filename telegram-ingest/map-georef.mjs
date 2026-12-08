@@ -48,7 +48,7 @@ export function imageSize(buffer) {
 }
 
 const finite = (n) => typeof n === 'number' && Number.isFinite(n);
-const unit = (v) => finite(Number(v)) && Number(v) >= -0.05 && Number(v) <= 1.05;
+const unit = (v) => v != null && v !== '' && finite(Number(v)) && Number(v) >= -0.05 && Number(v) <= 1.05;
 export function validXY(p) { return Boolean(p) && unit(p.x) && unit(p.y); }
 
 /** Комплексна підгонка подібності z = a·w + b за найменшими квадратами. */
@@ -108,7 +108,8 @@ export function georeference(refs, size, limits = GEOREF_LIMITS) {
   const base = { used: pairs.length, dropped, rotationDeg, widthKm, rmsKm };
   if (Math.abs(rotationDeg) > limits.maxRotationDeg) return { ok: false, reason: 'rotated', ...base };
   if (widthKm < limits.minScaleKm || widthKm > limits.maxScaleKm) return { ok: false, reason: 'scale', ...base };
-  if (pairs.length >= 3 && rmsKm > limits.maxRmsKm) return { ok: false, reason: 'inconsistent', ...base };
+  // Карта всієї країни має іншу проєкцію — допуск росте з масштабом.
+  if (pairs.length >= 3 && rmsKm > Math.max(limits.maxRmsKm, widthKm * 0.03)) return { ok: false, reason: 'inconsistent', ...base };
 
   return {
     ok: true,

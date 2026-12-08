@@ -155,6 +155,24 @@ function markerType(type){
   return TYPES.find(t=>t.id==='shahed')||TYPES[0];
 }
 function markerPosition(marker){ return marker?.pos || marker?.position || null; }
+/** Решта шляху з сервера (точка призначення, далі «на А/Б»); без нього — лише точка призначення. */
+function markerPath(marker,dest){
+  // Порожній path від сервера = ціль уже минула точку призначення: назад до неї не ведемо.
+  if(Array.isArray(marker.path))return marker.path.filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon)).map(p=>({lat:p.lat,lon:p.lon}));
+  return dest?[{lat:dest.lat,lon:dest.lon}]:[];
+}
+/** Від бази по ламаній: на кожній точці повертаємо на наступну, після останньої — переліт ≤80 км. */
+function walkPath(anchor,path,travelled,hd){
+  let from=anchor,course=hd,left=travelled;
+  for(const p of path){
+    const d=haversineKm(from,p);
+    if(d<0.05)continue;
+    course=bearingTo(from,p);
+    if(left<=d)return{pt:left>0?destPoint(from,course,left):from,course};
+    left-=d;from=p;
+  }
+  return{pt:left>0?destPoint(from,course,Math.min(REAL_MAX_OVERSHOOT_KM,left)):from,course};
+}
 function markerTarget(marker){
   const t=markerType(marker.type);
   const pos=markerPosition(marker);
@@ -165,6 +183,7 @@ function markerTarget(marker){
     count:Math.max(1,Number(marker.count)||1), lost:marker.status==='lost', estimated:Boolean(marker.estimated), approx:Boolean(marker.approx),
     lo:pos.lon, la:pos.lat, anchorLo:pos.lon, anchorLa:pos.lat, anchorAt:at,
     dest:dest&&Number.isFinite(dest.lat)&&Number.isFinite(dest.lon)?{lat:dest.lat,lon:dest.lon,label:dest.label||null}:null,
+    path:markerPath(marker,dest&&Number.isFinite(dest.lat)?dest:null),
     route:((marker.route||marker.history)||[]).filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon)),
     hd:bearing, sp:Number.isFinite(marker.speedKmh)?marker.speedKmh:0,
     wx:lon2x(pos.lon,Z8), wy:lat2y(pos.lat,Z8),
@@ -186,6 +205,7 @@ function syncMarkerTarget(marker){
     existing.anchorLo=pos.lon; existing.anchorLa=pos.lat;
     existing.anchorAt=Number(marker.serverTime||marker.t0)||Date.now();
     existing.dest=dest&&Number.isFinite(dest.lat)&&Number.isFinite(dest.lon)?{lat:dest.lat,lon:dest.lon,label:dest.label||null}:null;
+    existing.path=markerPath(marker,existing.dest);
     existing.route=((marker.route||marker.history)||[]).filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon));
     existing.hd=bearing; existing.sp=Number.isFinite(marker.speedKmh)?marker.speedKmh:existing.sp;
     return existing;
@@ -966,14 +986,11 @@ function loop(now){
       const ageH=Math.max(0,serverNow()-tg.anchorAt)/3600000;
       const travelled=tg.lost||tg.estimated?0:ageH*tg.sp;
       let pt=anchor,course=tg.hd;
-      if(tg.dest){
-        // До точки призначення — по прямій від бази; далі — по тому ж курсу, не більше 80 км.
-        const dist=haversineKm(anchor,tg.dest);
-        const inbound=dist>0.05?bearingTo(anchor,tg.dest):tg.hd;
-        if(travelled<=dist){ pt=travelled>0?destPoint(anchor,inbound,travelled):anchor; course=inbound; }
-        else{ pt=destPoint(tg.dest,inbound,Math.min(REAL_MAX_OVERSHOOT_KM,travelled-dist)); course=inbound; }
+      if(tg.path&&tg.path.length){
+        // По шляху від бази: точка призначення, далі наступні міста; після кінця — переліт ≤80 км.
+        ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd));
       }else if(travelled>0){
-        pt=destPoint(anchor,tg.hd,travelled);
+        pt=destPoint(anchor,tg.hd,Math.min(REAL_MAX_OVERSHOOT_KM,travelled));
       }
       if(snapTargetsUntil>now||tg.vh==null){ tg.lo=pt.lon; tg.la=pt.lat; }
       else{
@@ -1010,6 +1027,8 @@ function loop(now){
 
 /* ═════ тривоги — реальні дані з alerts.in.ua ═════ */
 const dur=t=>{const s=Math.max(0,(Date.now()-t)/1000|0),h=s/3600|0;
+  // Тривоги на окупованих територіях тривають роками: «1709 дн.», а не «41021:08:50».
+  if(h>=48){const d=h/24|0;return d>=365?(d/365|0)+' р. '+(d%365)+' дн.':d+' дн. '+(h%24)+' год';}
   return h>=1?pad(h)+':'+pad((s%3600)/60)+':'+pad(s%60):pad(s/60)+':'+pad(s%60);};
 
 

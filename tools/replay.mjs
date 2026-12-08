@@ -52,10 +52,14 @@ console.log(`Прогін ${batch.length} повідомлень з ${path.basen
 configurePipeline({ aiLogFile: path.join(root, 'telegram-ingest', 'logs', 'replay-results.log') });
 
 let ok = 0, empty = 0, failed = 0;
+// Зберігаємо реальні проміжки між повідомленнями (стиснуті у 14 хв), щоб сервер міг виміряти швидкість.
+const lastDate = Math.max(...batch.map((p) => Number(p.date) || 0));
+const startedAt = Math.floor(Date.now() / 1000);
 for (const original of batch) {
+  const lag = lastDate && Number(original.date) ? Math.min(14 * 60, Math.max(0, lastDate - Number(original.date))) : 0;
   const payload = {
     ...original,
-    date: Math.floor(Date.now() / 1000),
+    date: Math.floor(Date.now() / 1000) - Math.max(0, lag - (Math.floor(Date.now() / 1000) - startedAt)),
     media: (original.media || []).filter((m) => m.status !== 'queued'),
   };
   rememberMessage(payload.channelId, { date: payload.date, text: payload.text });

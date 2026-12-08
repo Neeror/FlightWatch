@@ -18,6 +18,11 @@ export const TRACKER_CONFIG = Object.freeze({
   maxSegmentSpeedKmh: 4_500,
   defaultLifeMin: 45,
   maxCount: 8,
+  /** Видалена ціль ще стільки тримається в стані (не показується) — щоб пізнє оновлення її відродило. */
+  softDeleteMs: 10 * 60_000,
+  /** Наступний «курс на Y» того ж каналу в межах цього радіуса від попереднього X — та сама ціль. */
+  chainRadiusKm: 80,
+  chainWindowMs: 20 * 60_000,
   stale: Object.freeze({
     uav: Object.freeze({ lostAfterMs: 12 * 60_000, deleteAfterMs: 25 * 60_000 }),
     jet: Object.freeze({ lostAfterMs: 10 * 60_000, deleteAfterMs: 20 * 60_000 }),
@@ -152,10 +157,31 @@ function markersForReply(state, payload) {
   const parent = payload?.replyTo ?? payload?.parentId;
   if (parent == null) return [];
   const ref = `${payload.channelId ?? ''}:${parent}`;
-  return Object.values(state.markers).filter((m) => (m.messages || []).includes(ref));
+  return liveMarkers(state).filter((m) => (m.messages || []).includes(ref));
 }
+const isDeleted = (m) => m?.status === 'deleted';
+function liveMarkers(state) { return Object.values(state.markers).filter((m) => !isDeleted(m)); }
+
+/**
+ * М'яке видалення: ціль зникає з мапи одразу, але ще softDeleteMs лежить у стані.
+ * Збита/скасована ціль не відроджується; зникла за часом — відроджується новим повідомленням.
+ */
+function softDelete(marker, reason, now) {
+  marker.status = 'deleted';
+  marker.deletedAt = now;
+  marker.deletedReason = reason;
+  return { type: 'marker:delete', id: marker.id, reason };
+}
+function revive(marker) {
+  if (!isDeleted(marker)) return;
+  delete marker.deletedAt;
+  delete marker.deletedReason;
+  marker.status = 'active';
+}
+
 function nextAlarm(state, now) {
   const times = Object.values(state.markers).flatMap((m) => {
+    if (isDeleted(m)) return [(m.deletedAt || now) + TRACKER_CONFIG.softDeleteMs];
     const c = staleConfig(m);
     const seen = new Date(m.lastSeenAt).getTime();
     return [seen + c.lostAfterMs, seen + c.deleteAfterMs];
@@ -176,14 +202,19 @@ function candidateId(payload, target) {
   return value == null ? null : String(value);
 }
 
-function mergeCandidate(state, target, position) {
+function mergeCandidate(state, target, position, at = Date.now(), claimed = new Set()) {
   const kind = kindOf(target);
-  const at = position || null;
-  if (!at) return null;
-  return Object.values(state.markers).find((m) => m.kind === kind
-    && !m.estimated
-    && haversineKm(m.position, at) <= TRACKER_CONFIG.mergeRadiusKm
-    && m.status !== 'deleted') || null;
+  if (!position) return null;
+  // Порівнюємо з розрахунковою позицією на момент повідомлення: шахед за 10 хв пролітає 25+ км.
+  let best = null, bestKm = Infinity;
+  for (const m of liveMarkers(state)) {
+    // ціль, уже взята цим повідомленням, — інша іконка тієї ж карти, не зливаємо
+    if (m.kind !== kind || m.estimated || claimed.has(m.id)) continue;
+    const here = positionAt(m, at) || m.position;
+    const km = Math.min(haversineKm(here, position), haversineKm(m.position, position));
+    if (km <= TRACKER_CONFIG.mergeRadiusKm && km < bestKm) { best = m; bestKm = km; }
+  }
+  return best;
 }
 
 /**
@@ -215,25 +246,59 @@ export function approachPoint(destination, course = null) {
 }
 
 /** Той самий «курс на X» з іншого каналу — це та сама ціль, а не нова. */
-function sameCourseMarker(state, target, destination, at) {
+function sameCourseMarker(state, target, destination, at, claimed = new Set()) {
   const kind = kindOf(target);
-  return Object.values(state.markers).find((m) => m.kind === kind
+  return liveMarkers(state).find((m) => m.kind === kind && !claimed.has(m.id)
     && m.destination
     && haversineKm(m.destination, destination) <= 15
     && at - m.lastSeenAt <= 20 * 60_000) || null;
 }
 
-function speedFrom(previous, position, publishedAt, marker) {
+/**
+ * Канал веде одну ціль серією: «Рівне: курсом на Забороль» → «курсом на Великий Житин».
+ * Новий «курс на Y» того ж каналу, того ж виду й області, з Y неподалік попереднього X —
+ * продовження тієї ж цілі, а не нова.
+ */
+function courseSuccessor(state, payload, target, destination, at, claimed) {
+  const kind = kindOf(target);
+  const channel = String(payload.channelId ?? '');
+  const region = String(target.region || payload.region || '').toLowerCase().trim();
+  let best = null, bestKm = Infinity;
+  for (const m of liveMarkers(state)) {
+    if (claimed.has(m.id) || m.kind !== kind || !m.destination) continue;
+    if (String(m.channelId ?? '') !== channel) continue;
+    if (at - m.lastSeenAt > TRACKER_CONFIG.chainWindowMs || at < m.lastSeenAt - 60_000) continue;
+    const mRegion = String(m.region || '').toLowerCase().trim();
+    if (region && mRegion && region !== mRegion) continue;
+    const km = haversineKm(m.destination, destination);
+    if (km <= TRACKER_CONFIG.chainRadiusKm && km < bestKm) { best = m; bestKm = km; }
+  }
+  return best;
+}
+
+function blendSpeed(marker, measured) {
+  if (!Number.isFinite(measured)) return marker.speedKmh;
+  // Ковзне середнє: одне неточне повідомлення не кидає швидкість удвічі.
+  return marker.speedMeasured ? marker.speedKmh * 0.5 + measured * 0.5 : measured;
+}
+
+/** Зсув між фіксами менший за їх сумарну похибку (точки з карти ±10–20 км) — це шум, не рух. */
+function beyondNoise(previous, position, errKm = 0) {
+  const noise = 2 * ((Number(previous?.err) || 0) + (Number(errKm) || 0));
+  return haversineKm(previous, position) > Math.max(0.05, noise);
+}
+
+function speedFrom(previous, position, publishedAt, marker, errKm = 0) {
   if (!previous || !previous.at) return null;
   const hours = (publishedAt - previous.at) / 3_600_000;
   if (!(hours > 0)) return null;
   const distance = haversineKm(previous, position);
-  if (distance < 0.05) return null;
+  if (!beyondNoise(previous, position, errKm)) return null;
   const candidate = distance / hours;
   return candidate <= TRACKER_CONFIG.maxSegmentSpeedKmh ? candidate : null;
 }
 
-function applyFix(marker, position, publishedAt, source, explicitSpeed, explicitBearing) {
+function applyFix(marker, position, publishedAt, source, explicitSpeed, explicitBearing, errKm = 0) {
   // Орієнтовна позиція не годиться для виміру швидкості — перший справжній фікс стає базою.
   if (marker.approx) marker.history = [];
   const previous = marker.history.at(-1);
@@ -242,22 +307,25 @@ function applyFix(marker, position, publishedAt, source, explicitSpeed, explicit
     marker.lastSeenAt = Math.max(marker.lastSeenAt, publishedAt);
     marker.updatedAt = publishedAt;
   }
-  const measured = speedFrom(previous, position, publishedAt, marker);
+  const measured = speedFrom(previous, position, publishedAt, marker, errKm);
   const wanted = Number(explicitSpeed);
-  const speed = Number.isFinite(wanted) && wanted > 0 ? wanted : (measured ?? marker.speedKmh ?? defaultSpeed(marker));
+  const speed = Number.isFinite(wanted) && wanted > 0 ? wanted
+    : measured != null ? blendSpeed(marker, measured) : (marker.speedKmh ?? defaultSpeed(marker));
   marker.speedKmh = clampSpeed(marker, speed);
+  if (measured != null) marker.speedMeasured = true;
   const bearing = Number.isFinite(Number(explicitBearing))
     ? (Number(explicitBearing) + 360) % 360
-    : previous ? initialBearing(previous, position) : marker.bearing;
+    : previous && beyondNoise(previous, position, errKm) ? initialBearing(previous, position) : marker.bearing;
   if (Number.isFinite(bearing)) marker.bearing = bearing;
 
   if (!previous || publishedAt > previous.at + 500) {
-    marker.history = [...(marker.history || []), { ...position, at: publishedAt, source }].slice(-TRACKER_CONFIG.maxHistory);
+    marker.history = [...(marker.history || []), { ...position, at: publishedAt, source, ...(errKm ? { err: Math.round(errKm) } : {}) }].slice(-TRACKER_CONFIG.maxHistory);
   }
   marker.position = position;
   marker.t0 = publishedAt;
   marker.lastSeenAt = publishedAt;
   marker.updatedAt = publishedAt;
+  revive(marker);
   marker.status = 'active';
   marker.estimated = false;
   marker.approx = false;
@@ -270,10 +338,43 @@ function distanceToDestination(marker, position) {
   return dest ? { dest, km: haversineKm(position, dest) } : null;
 }
 
-function headingFor(marker) {
+/** Майбутній шлях: точка призначення, далі точки «на А/Б» по черзі. */
+function futurePath(marker) {
+  const dest = marker.destination ? normalizePosition(marker.destination) : null;
+  if (!dest) return [];
+  const rest = (marker.waypoints || []).map(normalizePosition).filter(Boolean);
+  return [dest, ...rest];
+}
+
+/** Де ціль і куди дивиться через elapsedKm від бази, з урахуванням ламаного шляху й перельоту. */
+function walk(marker, elapsedKm) {
+  let from = { ...marker.position };
+  let bearing = Number.isFinite(marker.bearing) ? marker.bearing : 0;
+  let left = elapsedKm;
+  const path = futurePath(marker);
+  for (let i = 0; i < path.length; i += 1) {
+    const point = path[i];
+    const km = haversineKm(from, point);
+    if (km < 0.05) continue;
+    bearing = initialBearing(from, point);
+    if (left <= km) return { pos: destinationPoint(from, bearing, left), bearing, remaining: path.slice(i) };
+    left -= km;
+    // на точці повороту курс — уздовж відрізка, яким ціль долетіла
+    bearing = (initialBearing(point, from) + 180) % 360;
+    from = point;
+  }
+  const over = Math.min(TRACKER_CONFIG.maxOvershootKm, left);
+  return { pos: over > 0 ? destinationPoint(from, bearing, over) : from, bearing, remaining: [] };
+}
+
+function headingFor(marker, now = null) {
+  if (now != null && marker.position && marker.t0 && marker.speedKmh && !marker.estimated && futurePath(marker).length) {
+    const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
+    return walk(marker, elapsedKm).bearing;
+  }
   if (marker.destination) {
     const dest = normalizePosition(marker.destination);
-    if (dest && marker.position) return initialBearing(marker.position, dest);
+    if (dest && marker.position && haversineKm(marker.position, dest) > 0.05) return initialBearing(marker.position, dest);
   }
   return marker.bearing || 0;
 }
@@ -285,15 +386,7 @@ export function positionAt(marker, now = Date.now()) {
   if (!marker.destination && !Number.isFinite(marker.bearing)) return { ...marker.position };
   const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
   if (!elapsedKm) return { ...marker.position };
-  const bearing = headingFor(marker);
-  const toDest = distanceToDestination(marker, marker.position);
-  if (toDest && elapsedKm <= toDest.km) {
-    // ціль ще не долетіла до точки призначення — ведемо по відрізку
-    return destinationPoint(marker.position, initialBearing(marker.position, toDest.dest), elapsedKm);
-  }
-  const base = toDest ? toDest.dest : marker.position;
-  const overshootKm = Math.min(TRACKER_CONFIG.maxOvershootKm, toDest ? elapsedKm - toDest.km : elapsedKm);
-  return destinationPoint(base, bearing, overshootKm);
+  return walk(marker, elapsedKm).pos;
 }
 
 const GENERIC_WORDS = new Set([
@@ -379,11 +472,15 @@ export function processIngest(inputState, payload, now = Date.now()) {
   state.seenSources[source] = now;
   for (const [key, value] of Object.entries(state.seenSources)) if (value < now - TRACKER_CONFIG.dedupeWindowMs * 4) delete state.seenSources[key];
 
+  // Цілі, вже зачеплені цим повідомленням: два рядки одного поста — дві різні цілі.
+  const claimed = new Set();
   for (const target of targets) {
     // Авіацію (тактичну/стратегічну) на мапі не показуємо.
     if (isAviation(target)) { logs.push(`aviation skipped: ${source}`); continue; }
     const targetId = candidateId(payload, target);
-    const byId = targetId ? state.markers[targetId] : null;
+    let byId = targetId ? state.markers[targetId] || null : null;
+    // Збиту/скасовану ціль не воскрешаємо; зникла за часом — та сама ціль, відроджуємо.
+    if (byId && isDeleted(byId) && byId.deletedReason !== 'timeout') byId = null;
     const rawMode = String(target.mode || '').toLowerCase();
     const explicitPosition = normalizePosition(target.coordinates || target.position);
     const destination = normalizePosition(target.destination_coordinates || target.destination || target.target_point_coordinates);
@@ -392,35 +489,51 @@ export function processIngest(inputState, payload, now = Date.now()) {
 
     if (isClearStatus(target)) {
       const ids = new Set();
-      if (byId) ids.add(byId.id);
+      if (byId && !isDeleted(byId)) ids.add(byId.id);
       // «Впав💥» у відповідь на повідомлення — гасимо ціль, створену тим повідомленням.
       if (!ids.size) for (const marker of markersForReply(state, payload)) ids.add(marker.id);
       if (!ids.size) {
-        for (const marker of Object.values(state.markers)) {
+        for (const marker of liveMarkers(state)) {
           if (cancellationMatches(marker, target, payload)) ids.add(marker.id);
         }
       }
       const downStatus = /^(down|hit|explosion)$|впав|збит|знищ|вибух|мінус/i.test(String(target?.status || ''));
       if (!ids.size && downStatus && !targetText(target) && !(target?.region || payload?.region)) {
         // Ні місця, ні області, ні відповіді: якщо в каналі лише одна свіжа ціль — це вона.
-        const recent = Object.values(state.markers).filter((m) => String(m.channelId ?? '') === String(payload.channelId ?? '')
+        const recent = liveMarkers(state).filter((m) => String(m.channelId ?? '') === String(payload.channelId ?? '')
           && at - m.lastSeenAt <= 15 * 60_000);
         if (recent.length === 1) ids.add(recent[0].id);
       }
-      for (const id of ids) {
-        delete state.markers[id];
-        events.push({ type: 'marker:delete', id, reason: 'cancelled' });
-      }
+      for (const id of ids) events.push(softDelete(state.markers[id], 'cancelled', now));
       if (!ids.size) logs.push(`cancellation matched nothing: ${targetText(target) || source}`);
       continue;
     }
 
     const mode = rawMode || (explicitPosition ? 'over' : destination ? 'course' : 'unknown');
     const position = explicitPosition || normalizeRoute(target.route_coordinates)[0] || null;
-    let marker = byId || (position ? mergeCandidate(state, target, position) : null);
+    const waypoints = (Array.isArray(target.waypoints_coordinates) ? target.waypoints_coordinates : [])
+      .map(normalizePosition).filter(Boolean).slice(0, 8);
+
+    // ШІ інколи чіпляє id чужої цілі: стрибок, неможливий за швидкістю, — це інша ціль.
+    if (byId && position && !byId.approx && !byId.estimated && !isDeleted(byId)) {
+      const here = positionAt(byId, at) || byId.position;
+      const km = haversineKm(here, position);
+      const limit = Math.max(60, (profileFor(byId)[1] * 1.6) * Math.max(0, at - (byId.t0 || at)) / 3_600_000);
+      if (km > limit) { logs.push(`id jump ${byId.id} ${Math.round(km)} km — new target`); byId = null; }
+    }
+
+    let marker = byId || (position ? mergeCandidate(state, target, position, at, claimed) : null);
 
     if (mode === 'course' && !position) {
-      if (!marker && destination) marker = sameCourseMarker(state, target, destination, at);
+      if (!marker && destination) marker = sameCourseMarker(state, target, destination, at, claimed);
+      // Той самий канал і інше (хоч і близьке) місто — це наступна ланка серії, не повтор.
+      let chained = Boolean(marker && marker !== byId && marker.destination
+        && String(marker.channelId ?? '') === String(payload.channelId ?? '')
+        && haversineKm(marker.destination, destination) > 3);
+      if (!marker && destination) {
+        marker = courseSuccessor(state, payload, target, destination, at, claimed);
+        chained = Boolean(marker);
+      }
       if (!marker) {
         if (!destination) { logs.push(`course without destination: ${source}`); continue; }
         // Канали здебільшого пишуть лише «курс на X». Поточного місця не знаємо,
@@ -437,9 +550,34 @@ export function processIngest(inputState, payload, now = Date.now()) {
         marker.destination = { ...destination, label: target.target_point || target.targetPoint || null };
         marker.bearing = initialBearing(start, destination);
         marker.speedKmh = clampSpeed(marker, Number(explicitSpeed) || defaultSpeed(marker));
+        marker.waypoints = waypoints;
+        marker.courseAt = at;
         noteMessage(marker, payload);
+        claimed.add(marker.id);
         events.push(event('marker:create', marker));
         continue;
+      }
+      revive(marker);
+      if (chained && marker.destination && destination) {
+        // Ціль долетіла до попереднього X і повернула на Y. Орієнтовну позицію підтягуємо до X:
+        // канал пише новий курс, коли ціль уже там.
+        const oldDest = normalizePosition(marker.destination);
+        if (marker.approx && oldDest) {
+          const here = positionAt(marker, at) || marker.position;
+          if (haversineKm(here, oldDest) > 3) { marker.position = oldDest; marker.t0 = at; }
+        }
+        // Швидкість — з відстані між послідовними X за час між повідомленнями.
+        if (oldDest && marker.prevDest && marker.courseAt && at > marker.courseAt) {
+          const hours = (at - marker.courseAt) / 3_600_000;
+          const measured = haversineKm(marker.prevDest, oldDest) / hours;
+          const [lo, hi] = profileFor(marker);
+          if (measured >= lo * 0.5 && measured <= hi * 1.5) {
+            marker.speedKmh = clampSpeed(marker, blendSpeed(marker, measured));
+            marker.speedMeasured = true;
+          }
+        }
+        marker.prevDest = oldDest;
+        logs.push(`course chain ${marker.id}: ${marker.destination.label || '?'} → ${target.target_point || target.targetPoint || '?'}`);
       }
       // Ціль уже на мапі: переносимо базу в її розрахункову позицію на момент
       // повідомлення, щоб новий курс починався звідти, а не з давнього фіксу.
@@ -461,7 +599,9 @@ export function processIngest(inputState, payload, now = Date.now()) {
       marker.targetPoint = target.target_point || target.targetPoint || marker.targetPoint;
       marker.directionText = target.direction || marker.directionText;
       marker.count = Math.max(marker.count || 1, parseCount(target.count));
+      if (destination) { marker.waypoints = waypoints; marker.courseAt = at; }
       noteMessage(marker, payload);
+      claimed.add(marker.id);
       events.push(event('marker:update', marker));
       continue;
     }
@@ -469,9 +609,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
     if (!position) { logs.push(`target without explicit coordinates: ${source}`); continue; }
 
     const fixSource = { channelId: payload.channelId, messageId: payload.id, chat: payload.chat };
+    const errKm = target.position_source === 'map' ? Math.min(60, Number(target.position_error_km) || 15) : 0;
     if (!marker) {
       marker = ensureMarker(state, payload, target, position, at);
-      applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing);
+      applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing, errKm);
       noteMessage(marker, payload);
       events.push(event('marker:create', marker));
     } else {
@@ -481,7 +622,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
         logs.push(`stale fix ignored for ${marker.id}: ${source}`);
         continue;
       }
-      applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing);
+      applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing, errKm);
       noteMessage(marker, payload);
       events.push(event('marker:update', marker));
     }
@@ -493,8 +634,12 @@ export function processIngest(inputState, payload, now = Date.now()) {
       marker.history = [...points, ...marker.history].slice(-TRACKER_CONFIG.maxHistory);
       marker.routeText = (target.route || []).slice(0, 12);
     }
-    if (destination) marker.destination = { ...destination, label: target.target_point || target.targetPoint || null };
-    else if (target.target_point || target.targetPoint) {
+    claimed.add(marker.id);
+    if (destination) {
+      marker.destination = { ...destination, label: target.target_point || target.targetPoint || null };
+      marker.waypoints = waypoints;
+      marker.courseAt = at;
+    } else if (target.target_point || target.targetPoint) {
       const text = target.target_point || target.targetPoint;
       marker.targetPoint = text;
     }
@@ -512,17 +657,27 @@ export function processIngest(inputState, payload, now = Date.now()) {
 export function processAlarm(inputState, now = Date.now()) {
   const state = structuredClone(inputState || createState()), events = [];
   for (const marker of Object.values(state.markers)) {
+    if (isDeleted(marker)) {
+      // остаточне видалення після 10 хв «кошика»
+      if (now - (marker.deletedAt || 0) >= TRACKER_CONFIG.softDeleteMs) delete state.markers[marker.id];
+      continue;
+    }
     const age = now - marker.lastSeenAt, c = staleConfig(marker);
     const lifeMs = (marker.lifeMin || TRACKER_CONFIG.defaultLifeMin) * 60_000;
     if (age >= c.deleteAfterMs || now - marker.createdAt >= lifeMs + c.deleteAfterMs) {
-      delete state.markers[marker.id];
-      events.push({ type: 'marker:delete', id: marker.id, reason: 'timeout' });
+      events.push(softDelete(marker, 'timeout', now));
     } else if (age >= c.lostAfterMs && marker.status === 'active') {
       marker.status = 'lost';
       events.push(event('marker:update', marker));
     }
   }
   return { state, events, nextAlarmAt: nextAlarm(state, now) };
+}
+
+function futurePathFrom(marker, now) {
+  if (marker.estimated || !marker.position || !marker.t0 || !marker.speedKmh) return futurePath(marker);
+  const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
+  return walk(marker, elapsedKm).remaining.map((p) => ({ lat: p.lat, lon: p.lon }));
 }
 
 export function serializeMarkers(state, now = Date.now()) {
@@ -534,7 +689,9 @@ export function serializeMarkers(state, now = Date.now()) {
         ...structuredClone(marker),
         pos,
         route: (marker.history || []).slice(-12),
-        bearing: headingFor(marker),
+        // решта шляху від поточної точки — клієнт веде ціль по ній
+        path: futurePathFrom(marker, now),
+        bearing: headingFor(marker, now),
         speedKmh: marker.speedKmh || 0,
         t0: now,
         serverTime: now,

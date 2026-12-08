@@ -426,7 +426,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
         // Канали здебільшого пишуть лише «курс на X». Поточного місця не знаємо,
         // тож ставимо ціль на підльоті до X (по курсу з повідомлення або з
         // найближчого напрямку заходу) і ведемо до X. approx=true — позиція орієнтовна.
-        const course = Number.isFinite(Number(explicitBearing)) ? (Number(explicitBearing) + 360) % 360 : null;
+        const from = normalizePosition(target.from_coordinates);
+        // «з Брянщини» — заходить з того боку: курс від краю до міста.
+        const course = Number.isFinite(Number(explicitBearing)) ? (Number(explicitBearing) + 360) % 360
+          : from && haversineKm(from, destination) > 5 ? initialBearing(from, destination) : null;
         const start = approachPoint(destination, course);
         marker = ensureMarker(state, payload, target, start, at);
         marker.estimated = false;

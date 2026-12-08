@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { analyzeMessage, isAiEnabled } from "./ai-processor.mjs";
 import { resolveTargetSmart, regionHints } from "./geo-search.mjs";
+import { resolveTargets } from "./resolve-targets.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 let aiLogFile = path.join(__dirname, "deepseek-results.log");
@@ -108,7 +109,9 @@ async function loadContext(channelId) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.min(5_000, ingestTimeoutMs));
   try {
-    const response = await fetch(`${contextOrigin}/ingest/context?channel=${encodeURIComponent(channelId)}&limit=12`, {
+    // '*' — усі активні цілі (для карт, що показують ситуацію з усіх джерел)
+    const channel = channelId === '*' ? '' : channelId;
+    const response = await fetch(`${contextOrigin}/ingest/context?channel=${encodeURIComponent(channel)}&limit=${channel ? 12 : 20}`, {
       signal: controller.signal,
       headers: { Authorization: `Bearer ${ingestSecret}` },
     });
@@ -150,36 +153,6 @@ function queueAi(payload) {
   pumpAiQueue();
 }
 
-function isCancelledTarget(target) {
-  return Boolean(target?.is_cancelled || target?.isCancelled)
-    || /^(clear|hit|down|explosion)$/i.test(String(target?.status || ''))
-    || /відбій|чисто|збит|знищ|уражен|впав|вибух|чули|мінус|не підтверд|зникл/i.test(String(target?.status || ''));
-}
-
-function modeOf(target, previous) {
-  const mode = String(target?.mode || '').toLowerCase();
-  if (isCancelledTarget(target)) return 'clear';
-  // «курс» без міста призначення, але з місцем — це ціль над місцем, що летить за course_deg.
-  if (mode === 'course' && !(target?.target_point || target?.targetPoint) && (target?.location_name || target?.location)) return 'over';
-  if (mode === 'over' || mode === 'course' || mode === 'route' || mode === 'clear') return mode;
-  if (target?.target_point || target?.targetPoint) return target?.location_name || target?.location ? 'over' : 'course';
-  return target?.location_name || target?.location ? 'over' : 'unknown';
-}
-
-function pickPrevious(context, target) {
-  const id = target?.target_id ?? target?.targetId;
-  if (id) {
-    const exact = context.find((marker) => marker.id === id);
-    if (exact) return exact;
-  }
-  const name = String(target?.location_name || '').toLowerCase();
-  if (name) {
-    const byName = context.find((marker) => String(marker.location || marker.targetPoint || '').toLowerCase() === name);
-    if (byName) return byName;
-  }
-  return null;
-}
-
 async function resolveName(name, target, near) {
   if (!name) return { ok: false, reason: 'empty-name', name };
   // «Барвінкове/Лозова», «Суми або Охтирка» — беремо перший варіант, що знайшовся.
@@ -201,7 +174,9 @@ function pumpAiQueue() {
     const payload = aiQueue.shift();
     aiActive += 1;
     (async () => {
-      const context = await loadContext(payload.channelId);
+      // Карта показує цілі всіх джерел — зіставляємо з усіма активними цілями.
+      const hasImages = (payload.media || []).some((m) => m.path && m.status !== 'queued');
+      const context = await loadContext(hasImages ? '*' : payload.channelId);
       const near = context[0]?.position || null;
       const hints = regionHints(payload.region, near);
       const analysis = await analyzeMessage({
@@ -215,82 +190,18 @@ function pumpAiQueue() {
       const aiLine = JSON.stringify({ ...payload, ai: analysis, aiProcessedAt: new Date().toISOString() });
       fs.appendFileSync(aiLogFile, aiLine + "\n", "utf8");
 
-      const resolvedTargets = [];
-      for (const target of analysis.targets || []) {
-        const previous = pickPrevious(context, target);
-        const mode = modeOf(target, previous);
-        const explicitRegion = target.region || null;
-        const region = explicitRegion || payload.region || previous?.region || null;
-        const cleaned = { ...target, mode, region, target_id: target.target_id || previous?.id || null };
-        delete cleaned.coordinates;
-        delete cleaned.destination_coordinates;
-        delete cleaned.route_coordinates;
-
-        if (mode === 'clear') {
-          if (dryRun) writeDryRun(payload, target, { ok: false, reason: 'cancelled', coordinates: null });
-          resolvedTargets.push(cleaned);
-          continue;
-        }
-
-        const anchor = previous?.position || near;
-
-        if (mode === 'course') {
-          const destName = target.target_point || target.targetPoint || target.location_name;
-          const dest = await resolveName(destName, { ...target, region }, anchor);
-          if (dest.ok) {
-            cleaned.destination_coordinates = dest.coordinates;
-            cleaned.target_point = dest.matchedName || target.target_point || destName;
-            recordResolved({ ...target, location_name: destName, region }, dest, payload);
-            if (dryRun) writeDryRun(payload, target, dest);
-          } else {
-            recordUnresolved({ ...target, location_name: destName, region }, dest, payload);
-            console.warn(`[gazetteer] course destination ${dest.reason}: ${destName}`);
-          }
-
-          if (target.from_location) {
-            const from = await resolveName(target.from_location, { ...target, region }, anchor);
-            if (from.ok) cleaned.coordinates = from.coordinates;
-          }
-          // Стару позицію не підставляємо як новий фікс: сервер сам веде ціль
-          // з її розрахункового місця до нової точки призначення (за target_id).
-          if (!dest.ok && !cleaned.coordinates) continue;
-          resolvedTargets.push(cleaned);
-          continue;
-        }
-
-        const route = Array.isArray(target.route) ? target.route.filter(Boolean) : [];
-        const coords = [];
-        for (const name of route) {
-          const resolved = await resolveName(name, { ...target, region }, anchor);
-          if (resolved.ok) coords.push({ ...resolved.coordinates, name: resolved.matchedName });
-        }
-        if (coords.length > 1) {
-          cleaned.route_coordinates = coords;
-          cleaned.route = coords.map((point) => point.name);
-        }
-
-        const name = target.location_name || target.location || target.from_location;
-        const resolved = await resolveName(name, { ...target, region }, anchor);
-        if (!resolved.ok) {
+      const resolvedTargets = await resolveTargets(analysis, payload, context, {
+        resolveName,
+        onResolved: (target, resolved) => {
+          recordResolved(target, resolved, payload);
+          if (dryRun) writeDryRun(payload, target, resolved);
+        },
+        onUnresolved: (target, resolved) => {
           recordUnresolved(target, resolved, payload);
           if (dryRun) writeDryRun(payload, target, resolved);
           console.warn(`[gazetteer] ${resolved.reason}: ${targetLabel(target)}`, resolved.variants?.map((item) => item.name));
-          continue;
-        }
-        recordResolved({ ...target, location_name: name, region }, resolved, payload);
-        if (dryRun) writeDryRun(payload, target, resolved);
-        cleaned.location_name = resolved.matchedName || name;
-        cleaned.coordinates = resolved.coordinates;
-
-        if (target.target_point || target.targetPoint) {
-          const dest = await resolveName(target.target_point || target.targetPoint, { ...target, region }, resolved.coordinates);
-          if (dest.ok) {
-            cleaned.destination_coordinates = dest.coordinates;
-            cleaned.target_point = dest.matchedName || target.target_point;
-          }
-        }
-        resolvedTargets.push(cleaned);
-      }
+        },
+      });
 
       if (dryRun) {
         console.log(`[dry-run] ${payload.chatRef}/${payload.id}: ${resolvedTargets.length} resolved targets; Worker POST skipped`);

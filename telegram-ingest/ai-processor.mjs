@@ -75,15 +75,18 @@ function compactMessages(messages) {
 }
 
 const MAP_RULES = [
-  "КАРТИНКИ",
-  "До повідомлення додано зображення. Якщо це карта або схема з цілями:",
-  "• кожна іконка (або група іконок) цілі — окремий target; count = кількість іконок у групі;",
-  "• location_name — найближчий ПІДПИСАНИЙ на карті населений пункт біля іконки (беремо підпис з карти, не вигадуємо);",
-  "• стрілка/пунктир від цілі — курс: course_deg = напрямок стрілки (0=північ, 90=схід); target_point — населений пункт, у який упирається стрілка, якщо він підписаний;",
-  "• mode=\"over\", якщо видно місце цілі; mode=\"course\", якщо видно лише напрямок на місто;",
-  "• тип — за формою іконки або легендою (дрон-трикутник = «Ударний БпЛА», ракета = «Крилата ракета» тощо);",
-  "• не дублюй ціль, якщо вона вже є в тексті повідомлення або серед активних цілей — тоді поверни її target_id.",
-  "Якщо зображення — не карта з цілями (фото, реклама, скріншот тривог), не бери з нього targets.",
+  "КАРТИНКИ (номер картинки = порядок, з 0)",
+  "Для КОЖНОЇ картинки додай у maps запис {\"image\":N,\"kind\":\"targets|alerts|other\",\"refs\":[...]}:",
+  "• kind=\"targets\" — карта з іконками/стрілками цілей; \"alerts\" — карта повітряних тривог (зафарбовані області, без цілей); \"other\" — фото, реклама, наслідки.",
+  "• refs — 3–6 ЧІТКО читабельних підписів населених пунктів, розкиданих по карті (бажано великі міста): {\"name\":\"Дніпро\",\"x\":0.475,\"y\":0.448}, де x,y — точка самого міста (крапка/центр підпису) як частка ширини і висоти картинки від лівого верхнього кута, 3 знаки. Не вигадуй підписів, яких не бачиш.",
+  "Для kind=\"targets\" кожна іконка/стрілка цілі (група іконок поруч = одна ціль з count) — окремий target з полем",
+  "\"map\":{\"image\":N,\"x\":0.70,\"y\":0.03,\"head_x\":0.65,\"head_y\":0.07} — x,y — де ціль зараз (хвіст стрілки або центр іконки), head_x/head_y — вістря стрілки (куди летить), або null без стрілки.",
+  "• тип — за кольором/формою і ЛЕГЕНДОЮ карти, якщо вона є;",
+  "• location_name — підписаний населений пункт під/біля іконки, лише якщо підпис справді читається, інакше null (позицію порахуємо з map);",
+  "• target_point — підписаний пункт, у який упирається стрілка, або пункт з тексту повідомлення;",
+  "• mode=\"over\" для іконки на карті; course_deg можна не рахувати — його візьмемо зі стрілки;",
+  "• якщо ціль з карти — це активна ціль або ціль з тексту, поверни її target_id і НЕ дублюй.",
+  "Для kind=\"alerts\" і \"other\" цілей з картинки не бери.",
 ].join("\n");
 
 function buildPrompt(payload, hasImages = false) {
@@ -109,6 +112,9 @@ function buildPrompt(payload, hasImages = false) {
     "2. «на X», «курсом на X», «летить на X», «у напрямку X», «рухається до X», «прямує на X», «далі на X» — X це точка призначення: mode=\"course\", target_point=X. Моніторингові канали «на X» майже завжди пишуть саме про курс. location_name — останнє відоме місце цілі з previous_markers, якщо воно є; НЕ підставляй X у location_name.",
     "2а. «з X на Y», «від X курсом на Y» — mode=\"over\", location_name=X, target_point=Y.",
     "2б. «на А/Б» — ОДНА ціль (група) з target_point=А; Б додай у route. Не розбивай на кілька targets.",
+    "2в. route — населені пункти, які ціль пролетить ПІСЛЯ target_point, по порядку («через А на Б» → target_point=А, route=[Б]).",
+    "2г. «з Брянщини», «з Харківщини», «з моря», «з Криму», «з Білорусі» — from_location=ця назва як є (сервер визначить напрямок заходу).",
+    "2д. Канал часто веде ОДНУ ціль серією повідомлень: «Рівне: курсом на Забороль», потім «Рівне: курсом на Шпанів» — це та сама ціль з новою точкою: поверни target_id активної цілі того ж типу в тій самій області.",
     "3. Кілька рядків/областей з різними цілями — окремий target для кожного рядка. Кількість («2 БпЛА», «група з 3») — це count, а не кілька targets.",
     "3а. «+1», «ще 1», «плюс» — нова ціль поруч із попередньою того ж каналу (target_id=null), той самий курс, якщо інший не вказано.",
     "4. Знайди, до якої активної цілі належить оновлення, і поверни її id у target_id. Якщо це нова ціль — target_id=null. Не прив'язуй повідомлення до цілі іншого типу або далекої області.",
@@ -121,7 +127,7 @@ function buildPrompt(payload, hasImages = false) {
     "11. Тип пиши по-українськи: «Ударний БпЛА», «Реактивний БпЛА», «Розвідувальний БпЛА», «Крилата ракета», «Балістика», «КАБ», «FPV дрон», «БпЛА «Молнія»». Якщо невідомо — «unknown».",
 
     "ФОРМАТ ВІДПОВІДІ",
-    `{"summary":"коротко","targets":[{"target_id":null,"type":"Ударний БпЛА","count":1,"mode":"over|course|clear|unknown","location_name":"поточне місце або null","from_location":"звідки, якщо сказано, або null","target_point":"куди летить, або null","route":["проміжна 1"],"region":"область/район або null","direction":"текстом або null","course_deg":null,"speed_kmh":null,"is_cancelled":false,"status":"moving|clear|hit|down|explosion|unknown","confidence":0.0,"evidence":"уривок"}],"assessment":true,"uncertainties":["..."]}`,
+    `{"summary":"коротко","targets":[{"target_id":null,"type":"Ударний БпЛА","count":1,"mode":"over|course|clear|unknown","location_name":"поточне місце або null","from_location":"звідки, якщо сказано, або null","target_point":"куди летить, або null","route":["проміжна 1"],"region":"область/район або null","direction":"текстом або null","course_deg":null,"speed_kmh":null,"is_cancelled":false,"status":"moving|clear|hit|down|explosion|unknown","confidence":0.0,"evidence":"уривок","map":null}],"maps":[],"assessment":true,"uncertainties":["..."]}`,
     "Не повертай coordinates. Назви — лише назва населеного пункту в називному відмінку (без прийменників, району, громади, скісних рисок і дужок): «Запоріжжя», а не «Запоріжжя(…)».",
 
     hasImages ? MAP_RULES : "",
@@ -135,6 +141,7 @@ export async function analyzeMessage(payload) {
   if (!enabled || !apiKey) return null;
 
   const images = [];
+  const imageFiles = [];
   for (const item of payload.media || []) {
     if (!item.path || item.status === "queued") continue;
     const absolutePath = path.resolve(__dirname, item.path);
@@ -144,6 +151,7 @@ export async function analyzeMessage(payload) {
     if (fs.statSync(absolutePath).size > 8 * 1024 * 1024) continue;
     const base64 = fs.readFileSync(absolutePath).toString("base64");
     images.push({ type: "image_url", image_url: { url: `data:${mime};base64,${base64}`, detail: "high" } });
+    imageFiles.push(absolutePath);
     if (images.length >= 4) break;
   }
   const content = [{ type: "text", text: buildPrompt(payload, images.length > 0) }, ...images];
@@ -193,5 +201,8 @@ export async function analyzeMessage(payload) {
     }
   }
   if (!Array.isArray(parsed.targets)) parsed.targets = [];
+  if (!Array.isArray(parsed.maps)) parsed.maps = [];
+  // Порядок картинок, як їх бачив ШІ, — для прив'язки карти до координат.
+  Object.defineProperty(parsed, "imageFiles", { value: imageFiles, enumerable: false });
   return parsed;
 }

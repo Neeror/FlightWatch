@@ -9,7 +9,7 @@ import connections from "telegram/network/connection/index.js";
 import input from "input";
 import { matchMessage } from "./matcher.mjs";
 import { analyzeMessage, isAiEnabled, validateAiConfig } from "./ai-processor.mjs";
-import { resolveTarget } from "./gazetteer.mjs";
+import { resolveTargetSmart, regionHints } from "./geo-search.mjs";
 
 const { TelegramClient } = telegram;
 const { StringSession } = sessions;
@@ -85,7 +85,7 @@ function recordUnresolved(target, resolved, payload) {
   fs.writeFileSync(unresolvedLogFile, `${lines.join('\n')}\n`, 'utf8');
 }
 function recordResolved(target, resolved, payload) {
-  if (resolved.method !== 'stem' && resolved.method !== 'fuzzy') return;
+  if (!['stem', 'fuzzy', 'initials', 'initials-nearest', 'nominatim', 'wikipedia'].includes(resolved.method)) return;
   logJsonLine(resolvedLogFile, { searched: target.location_name, region: target.region || null, matched: resolved.matchedName, method: resolved.method, score: resolved.score ?? null, coordinates: resolved.coordinates, channel: payload.chatRef, messageId: payload.id, at: new Date().toISOString() });
 }
 function writeDryRun(payload, target, resolved) {
@@ -122,6 +122,45 @@ async function postToWorker(payload) {
   console.error('Worker ingest failed after 3 attempts; payload retained in local AI log', JSON.stringify(payload));
   return false;
 }
+
+/* ── контекст цілей із Worker (попередні точки для швидкості/курсу) ── */
+const CONTEXT_TTL_MS = 10_000;
+const contextCache = new Map();
+let contextOrigin = '';
+try { contextOrigin = new URL(ingestUrl).origin; } catch {}
+
+async function loadContext(channelId) {
+  if (!contextOrigin || !ingestSecret || !channelId) return [];
+  const cached = contextCache.get(channelId);
+  if (cached && Date.now() - cached.at < CONTEXT_TTL_MS) return cached.markers;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.min(5_000, ingestTimeoutMs));
+  try {
+    const response = await fetch(`${contextOrigin}/ingest/context?channel=${encodeURIComponent(channelId)}&limit=12`, {
+      signal: controller.signal,
+      headers: { Authorization: `Bearer ${ingestSecret}` },
+    });
+    if (!response.ok) return cached?.markers || [];
+    const body = await response.json();
+    const markers = Array.isArray(body.markers) ? body.markers : [];
+    contextCache.set(channelId, { at: Date.now(), markers });
+    return markers;
+  } catch {
+    return cached?.markers || [];
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/* ── коротка історія каналу для розуміння контексту ── */
+const recentByChannel = new Map();
+function rememberMessage(channelId, message) {
+  if (!channelId) return;
+  const list = recentByChannel.get(channelId) || [];
+  list.push({ at: Number(message.date) * 1000 || Date.now(), text: message.text || '' });
+  recentByChannel.set(channelId, list.slice(-10));
+}
+
 const mediaDir = path.join(__dirname, String(cfg.mediaDir || "media"));
 fs.mkdirSync(mediaDir, { recursive: true });
 
@@ -199,50 +238,156 @@ function emit(payload) {
 }
 
 const aiQueue = [];
-const aiConcurrency = Math.max(1, Number(process.env.DEEPSEEK_MAX_CONCURRENCY || 10));
+const aiConcurrency = Math.max(1, Number(process.env.DEEPSEEK_MAX_CONCURRENCY || 4));
+const AI_QUEUE_MAX = Math.max(50, Number(process.env.DEEPSEEK_QUEUE_MAX || 200));
 let aiActive = 0;
 
 function queueAi(payload) {
   if (!isAiEnabled()) return;
   aiQueue.push(payload);
+  if (aiQueue.length > AI_QUEUE_MAX) aiQueue.splice(0, aiQueue.length - AI_QUEUE_MAX);
   pumpAiQueue();
+}
+
+function isCancelledTarget(target) {
+  return Boolean(target?.is_cancelled || target?.isCancelled)
+    || /^(clear|hit|down|explosion)$/i.test(String(target?.status || ''))
+    || /відбій|чисто|збит|знищ|уражен|впав|вибух|чули|мінус|не підтверд|зникл/i.test(String(target?.status || ''));
+}
+
+function modeOf(target, previous) {
+  const mode = String(target?.mode || '').toLowerCase();
+  if (isCancelledTarget(target)) return 'clear';
+  if (mode === 'over' || mode === 'course' || mode === 'route' || mode === 'clear') return mode;
+  if (target?.target_point || target?.targetPoint) return target?.location_name || target?.location ? 'over' : 'course';
+  return target?.location_name || target?.location ? 'over' : 'unknown';
+}
+
+function pickPrevious(context, target) {
+  const id = target?.target_id ?? target?.targetId;
+  if (id) {
+    const exact = context.find((marker) => marker.id === id);
+    if (exact) return exact;
+  }
+  const name = String(target?.location_name || '').toLowerCase();
+  if (name) {
+    const byName = context.find((marker) => String(marker.location || marker.targetPoint || '').toLowerCase() === name);
+    if (byName) return byName;
+  }
+  return null;
+}
+
+async function resolveName(name, target, near) {
+  if (!name) return { ok: false, reason: 'empty-name', name };
+  return resolveTargetSmart({ ...target, location_name: name, near }, { near });
+}
+
+function targetLabel(target) {
+  return target.location_name || target.location || target.target_point || target.from_location || '[без назви]';
 }
 
 function pumpAiQueue() {
   while (aiActive < aiConcurrency && aiQueue.length) {
     const payload = aiQueue.shift();
     aiActive += 1;
-    analyzeMessage(payload)
-      .then((analysis) => {
-        if (!analysis) return;
-        const aiLine = JSON.stringify({ ...payload, ai: analysis, aiProcessedAt: new Date().toISOString() });
-        fs.appendFileSync(aiLogFile, aiLine + "\\n", "utf8");
-        const resolvedTargets = [];
-        for (const target of analysis.targets || []) {
-          const cleaned = { ...target };
-          delete cleaned.coordinates;
-          if (target.is_cancelled || /відбій|чисто|збит|знищ/i.test(String(target.status || ''))) {
-            if (dryRun) writeDryRun(payload, target, { ok: false, reason: 'cancelled', coordinates: null });
-            resolvedTargets.push(cleaned);
-            continue;
+    (async () => {
+      const context = await loadContext(payload.channelId);
+      const near = context[0]?.position || null;
+      const hints = regionHints(payload.region, near);
+      const analysis = await analyzeMessage({
+        ...payload,
+        previousMarkers: context,
+        recentMessages: recentByChannel.get(payload.channelId) || [],
+        regionHints: hints,
+      });
+      if (!analysis) return;
+
+      const aiLine = JSON.stringify({ ...payload, ai: analysis, aiProcessedAt: new Date().toISOString() });
+      fs.appendFileSync(aiLogFile, aiLine + "\n", "utf8");
+
+      const resolvedTargets = [];
+      for (const target of analysis.targets || []) {
+        const previous = pickPrevious(context, target);
+        const mode = modeOf(target, previous);
+        const explicitRegion = target.region || null;
+        const region = explicitRegion || payload.region || previous?.region || null;
+        const cleaned = { ...target, mode, region, target_id: target.target_id || previous?.id || null };
+        delete cleaned.coordinates;
+        delete cleaned.destination_coordinates;
+        delete cleaned.route_coordinates;
+
+        if (mode === 'clear') {
+          if (dryRun) writeDryRun(payload, target, { ok: false, reason: 'cancelled', coordinates: null });
+          resolvedTargets.push(cleaned);
+          continue;
+        }
+
+        const anchor = previous?.position || near;
+
+        if (mode === 'course') {
+          const destName = target.target_point || target.targetPoint || target.location_name;
+          const dest = await resolveName(destName, { ...target, region }, anchor);
+          if (dest.ok) {
+            cleaned.destination_coordinates = dest.coordinates;
+            cleaned.target_point = dest.matchedName || target.target_point || destName;
+            recordResolved({ ...target, location_name: destName, region }, dest, payload);
+            if (dryRun) writeDryRun(payload, target, dest);
+          } else {
+            recordUnresolved({ ...target, location_name: destName, region }, dest, payload);
+            console.warn(`[gazetteer] course destination ${dest.reason}: ${destName}`);
           }
-          const resolved = resolveTarget(target);
-          if (!resolved.ok) {
-            recordUnresolved(target, resolved, payload);
-            if (dryRun) writeDryRun(payload, target, resolved);
-            console.warn(`[gazetteer] ${resolved.reason}: ${target.location_name || '[без назви]'}`, resolved.variants?.map((item) => item.name));
-            continue;
+
+          if (target.from_location) {
+            const from = await resolveName(target.from_location, { ...target, region }, anchor);
+            if (from.ok) cleaned.coordinates = from.coordinates;
           }
-          recordResolved(target, resolved, payload);
+          // Стару позицію не підставляємо як новий фікс: сервер сам веде ціль
+          // з її розрахункового місця до нової точки призначення (за target_id).
+          if (!dest.ok && !cleaned.coordinates) continue;
+          resolvedTargets.push(cleaned);
+          continue;
+        }
+
+        const route = Array.isArray(target.route) ? target.route.filter(Boolean) : [];
+        const coords = [];
+        for (const name of route) {
+          const resolved = await resolveName(name, { ...target, region }, anchor);
+          if (resolved.ok) coords.push({ ...resolved.coordinates, name: resolved.matchedName });
+        }
+        if (coords.length > 1) {
+          cleaned.route_coordinates = coords;
+          cleaned.route = coords.map((point) => point.name);
+        }
+
+        const name = target.location_name || target.location || target.from_location;
+        const resolved = await resolveName(name, { ...target, region }, anchor);
+        if (!resolved.ok) {
+          recordUnresolved(target, resolved, payload);
           if (dryRun) writeDryRun(payload, target, resolved);
-          resolvedTargets.push({ ...cleaned, coordinates: resolved.coordinates, matched_location_name: resolved.matchedName });
+          console.warn(`[gazetteer] ${resolved.reason}: ${targetLabel(target)}`, resolved.variants?.map((item) => item.name));
+          continue;
         }
-        if (dryRun) {
-          console.log(`[dry-run] ${payload.chatRef}/${payload.id}: ${resolvedTargets.length} resolved targets; Worker POST skipped`);
-        } else {
-          void postToWorker({ ...payload, ai: { ...analysis, targets: resolvedTargets } });
+        recordResolved({ ...target, location_name: name, region }, resolved, payload);
+        if (dryRun) writeDryRun(payload, target, resolved);
+        cleaned.location_name = resolved.matchedName || name;
+        cleaned.coordinates = resolved.coordinates;
+
+        if (target.target_point || target.targetPoint) {
+          const dest = await resolveName(target.target_point || target.targetPoint, { ...target, region }, resolved.coordinates);
+          if (dest.ok) {
+            cleaned.destination_coordinates = dest.coordinates;
+            cleaned.target_point = dest.matchedName || target.target_point;
+          }
         }
-      })
+        resolvedTargets.push(cleaned);
+      }
+
+      if (dryRun) {
+        console.log(`[dry-run] ${payload.chatRef}/${payload.id}: ${resolvedTargets.length} resolved targets; Worker POST skipped`);
+      } else {
+        void postToWorker({ ...payload, ai: { ...analysis, targets: resolvedTargets } });
+      }
+    })()
       .catch((error) => console.error(`DeepSeek ${payload.chatRef}/${payload.id}:`, error.message))
       .finally(() => {
         aiActive -= 1;
@@ -259,6 +404,15 @@ function safeSegment(value) {
   return String(value ?? "unknown").replace(/[^a-zA-Z0-9._-]+/g, "_").slice(0, 120) || "unknown";
 }
 
+function imageExtension(mime) {
+  switch (String(mime || "").toLowerCase()) {
+    case "image/png": return "png";
+    case "image/webp": return "webp";
+    case "image/gif": return "gif";
+    default: return "jpg";
+  }
+}
+
 async function saveMedia(message, meta) {
   if (!message.media) return [];
   const messageDir = path.join(mediaDir, safeSegment(meta.ref), safeSegment(message.id));
@@ -271,7 +425,8 @@ async function saveMedia(message, meta) {
       : [];
   for (let index = 0; index < mediaItems.length; index += 1) {
     try {
-      const filePath = path.join(messageDir, `photo-${index + 1}`);
+      const mime = mediaItems[index]?.photo?.mimeType || mediaItems[index]?.document?.mimeType;
+      const filePath = path.join(messageDir, `photo-${index + 1}.${imageExtension(mime)}`);
       const downloaded = await message.downloadMedia({ outputFile: filePath });
       if (downloaded) {
         const resolved = typeof downloaded === "string" ? downloaded : filePath;
@@ -336,9 +491,10 @@ async function handle(evt, { isEdit }) {
       wasTracked: tracked.has(selfKey),
     });
     const media = message.media
-      ? [{ type: "photo", path: `media/${safeSegment(meta.ref)}/${safeSegment(message.id)}/photo-1`, original: true, status: "queued" }]
+      ? [{ type: "photo", path: `media/${safeSegment(meta.ref)}/${safeSegment(message.id)}/photo-1.jpg`, original: true, status: "queued" }]
       : [];
 
+    rememberMessage(meta.entityId, message);
     if (!result.matched) return;
 
     emit(

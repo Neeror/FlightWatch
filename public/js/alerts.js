@@ -263,15 +263,23 @@ function oblastState(title) {
   const ok = oblastKey(title);
   const full = fullOblasts.get(ok);
   let partial = null;
+  let startedAt = null;
   for (const a of byTitle.values()) {
     if (a.level !== 'oblast' && oblastKey(a.oblast) === ok) {
       partial = strongerLevel(partial, a.alertLevel);
+      if (a.startedAt && (!startedAt || a.startedAt < startedAt)) startedAt = a.startedAt;
+    }
+  }
+  if (startedAt == null) {
+    for (const a of byTitle.values()) {
+      if (a.level === 'oblast' && oblastKey(a.oblast) === ok && a.startedAt && (!startedAt || a.startedAt < startedAt)) startedAt = a.startedAt;
     }
   }
   return {
     status: full ? 'A' : partial ? 'P' : 'N',
     alertLevel: strongerLevel(full, partial) || null,
     fullAlertLevel: full || null,
+    startedAt,
   };
 }
 

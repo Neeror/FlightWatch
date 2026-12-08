@@ -6,6 +6,7 @@
 <title>Flight Watch · Онлайн мапа повітряних цілей</title>
 <script type="module" src="js/app.js"></script>
 <script src="/js/admin.js" defer></script>
+<script defer src="./js/presence.js"></script>
 <script defer src="./js/sheet.js"></script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -119,7 +120,8 @@
       <div class="chips" id="chips"></div>
       <div class="stamp">
         <span class="demo" id="streamStatus">немає зв’язку</span>
-        <span>Оновлено <span class="mono" id="clock">--:--:--</span> · <span class="mono">позиції орієнтовні</span></span>
+        <span class="api-state" id="apiState" data-state="ok">ONLINE</span>
+        <span>Оновлено <span class="mono" id="clock">--:--:--</span></span>
       </div>
     </div>
 
@@ -127,7 +129,7 @@
       <div id="levels"></div>
       <div id="vec" aria-hidden="true"></div>
       <canvas id="marks" aria-label="Повітряні цілі"></canvas>
-      <div class="target-tip" id="targetTip" hidden><b></b></div>
+      <div class="target-tip" id="targetTip" hidden><b></b><span class="tt-meta"></span></div>
       <div class="wm" aria-hidden="true"></div>
 
       <div class="fl-tl">

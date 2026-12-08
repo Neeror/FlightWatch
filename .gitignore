@@ -1,2 +1,11 @@
 .env
+.dev.vars
+.wrangler/
+node_modules/
+
+# Telegram: сесія = повний доступ до акаунта; config містить apiHash
+telegram-ingest/session.string
+telegram-ingest/config.json
 telegram-ingest/logs/
+telegram-ingest/media/
+telegram-ingest/*.log

@@ -25,6 +25,34 @@ const normalize = (value) => String(value ?? '')
 
 export function normalizeName(value) { return normalize(value); }
 
+/** Координати-орієнтири: центр області та кілька сусідніх назв для AI. */
+const REGION_POINTS = new Map();
+export function regionCentroid(region) {
+  const wanted = regionKey(region);
+  if (REGION_POINTS.has(wanted)) return REGION_POINTS.get(wanted);
+  const rows = GAZETTEER.filter((entry) => regionKey(entry.region) === wanted && entry.coords);
+  let point = null;
+  if (rows.length) {
+    const sum = rows.reduce((acc, entry) => [acc[0] + entry.coords[0], acc[1] + entry.coords[1]], [0, 0]);
+    point = { lat: sum[0] / rows.length, lon: sum[1] / rows.length };
+  }
+  REGION_POINTS.set(wanted, point);
+  return point;
+}
+
+export function nearbyNames(region, near = null, limit = 14) {
+  const wanted = regionKey(region);
+  const rows = GAZETTEER.filter((entry) => regionKey(entry.region) === wanted && entry.coords);
+  if (!rows.length) return [];
+  const center = near && Number.isFinite(near.lat) ? near : regionCentroid(region);
+  if (!center) return rows.slice(0, limit).map((entry) => entry.name);
+  return rows
+    .map((entry) => ({ name: entry.name, d: distanceKm([center.lat, center.lon], entry.coords) }))
+    .sort((a, b) => a.d - b.d)
+    .slice(0, limit)
+    .map((entry) => entry.name);
+}
+
 function parseName(value) {
   const source = String(value ?? '').trim();
   const open = source.indexOf('(');
@@ -96,25 +124,93 @@ function result(entry, method, score = null) {
 
 function failure(reason, name, variants = []) { return { ok: false, reason, name, variants }; }
 
+function useInitials(name) {
+  const raw = String(name ?? '');
+  const letters = normalize(raw).replace(/[^а-яіїєґ\s]/gu, ' ').trim().split(/\s+/).filter(Boolean);
+  if (letters.length >= 2 && letters.every((part) => part.length === 1)) return letters;
+  if (/\./.test(raw) && letters.length === 1 && letters[0].length >= 2 && letters[0].length <= 3) return [...letters[0]];
+  return [];
+}
+
+function matchesInitials(base, initials) {
+  const words = base.split(/[\s-]+/).filter(Boolean);
+  if (words.length !== initials.length) return false;
+  return words.every((word, index) => word[0] === initials[index]);
+}
+
+function nearestMatch(matches, near) {
+  if (!matches.length || !near || !Number.isFinite(near.lat)) return null;
+  const ranked = matches
+    .map((entry) => ({ entry, d: distanceKm([near.lat, near.lon], entry.coords) }))
+    .sort((a, b) => a.d - b.d);
+  if (ranked.length === 1) return ranked[0].entry;
+  if (ranked[0].d + 2 < ranked[1].d) return ranked[0].entry;
+  return null;
+}
+
 export function findLocation(name, region, entries = GAZETTEER, context = {}) {
   const query = parseName(name);
   if (!query.base) return failure('empty-name', name);
   const preparedEntries = entries.map((entry) => entry.base ? entry : ({ ...entry, ...parseName(entry.name) }));
-  const pool = scopedEntries(preparedEntries, region, context.district || query.district, context.community || query.community);
+  let pool = scopedEntries(preparedEntries, region, context.district || query.district, context.community || query.community);
+  // Невідома або хибно вказана область не повинна ховати реальне місто.
+  if (!pool.length) pool = preparedEntries;
   if (!pool.length) return failure('not-found', name);
 
   const full = pool.filter((entry) => normalize(entry.name) === normalize(name));
   if (full.length === 1) return result(full[0], 'exact');
   if (full.length > 1) return failure('ambiguous', name, full);
 
+  // «М. Л» → Михайло-Лукашеве: ініціали слів назви в межах області/району.
+  const initials = useInitials(name);
+  if (initials.length) {
+    const byInitials = pool.filter((entry) => matchesInitials(entry.base, initials));
+    if (byInitials.length === 1) return result(byInitials[0], 'initials');
+    if (byInitials.length > 1) {
+      const nearest = nearestMatch(byInitials, context.near);
+      if (nearest) return result(nearest, 'initials-nearest');
+      return failure('ambiguous', name, byInitials);
+    }
+  }
+
   const withoutParentheses = pool.filter((entry) => entry.base === query.base);
   if (withoutParentheses.length === 1) return result(withoutParentheses[0], 'without-parentheses');
-  if (withoutParentheses.length > 1) return failure('ambiguous', name, withoutParentheses);
+  if (withoutParentheses.length > 1) {
+    const nearest = nearestMatch(withoutParentheses, context.near);
+    if (nearest) return result(nearest, 'without-parentheses-nearest');
+    return failure('ambiguous', name, withoutParentheses);
+  }
 
   const queryStems = new Set(stemVariants(query.base));
   const stemMatches = pool.filter((entry) => stemVariants(entry.base).some((stem) => queryStems.has(stem)));
   if (stemMatches.length === 1) return result(stemMatches[0], 'stem');
-  if (stemMatches.length > 1) return failure('ambiguous', name, stemMatches);
+  if (stemMatches.length > 1) {
+    const nearest = nearestMatch(stemMatches, context.near);
+    if (nearest) return result(nearest, 'stem-nearest');
+    return failure('ambiguous', name, stemMatches);
+  }
+
+  // Якщо область указана хибно — та сама назва шукається по всій країні.
+  if (preparedEntries !== pool) {
+    const nationalExact = preparedEntries.filter((entry) => normalize(entry.name) === normalize(name));
+    if (nationalExact.length === 1) return result(nationalExact[0], 'exact-national');
+    if (nationalExact.length > 1) {
+      const nearest = nearestMatch(nationalExact, context.near);
+      if (nearest) return result(nearest, 'exact-national-nearest');
+    }
+    const nationalBase = preparedEntries.filter((entry) => entry.base === query.base);
+    if (nationalBase.length === 1) return result(nationalBase[0], 'without-parentheses-national');
+    if (nationalBase.length > 1) {
+      const nearest = nearestMatch(nationalBase, context.near);
+      if (nearest) return result(nearest, 'without-parentheses-national-nearest');
+    }
+    const nationalStem = preparedEntries.filter((entry) => stemVariants(entry.base).some((stem) => queryStems.has(stem)));
+    if (nationalStem.length === 1) return result(nationalStem[0], 'stem-national');
+    if (nationalStem.length > 1) {
+      const nearest = nearestMatch(nationalStem, context.near);
+      if (nearest) return result(nearest, 'stem-national-nearest');
+    }
+  }
 
   // High-threshold fuzzy fallback. It cannot resolve a tie.
   const distance = (a, b) => {
@@ -137,7 +233,10 @@ export function findLocation(name, region, entries = GAZETTEER, context = {}) {
 
 export function resolveTarget(target, entries = GAZETTEER) {
   const locationName = target?.location_name ?? target?.location;
-  const found = findLocation(locationName, target?.region, entries, { district: target?.district, community: target?.community });
-  if (!found.ok) return found;
+  const found = findLocation(locationName, target?.region, entries, {
+    district: target?.district,
+    community: target?.community,
+    near: target?.near || target?.previous?.position || null,
+  });
   return found;
 }

@@ -9,7 +9,7 @@ import {
   alarmSummary,
   diffAlarms,
   GEO_TO_ALERT
-} from './alerts.js?v=20261108-1';
+} from './alerts.js?v=20261125-1';
 
 (async()=>{
 
@@ -54,7 +54,7 @@ const ADM1_ISO_TO_ALERT={
  'UA-48':'Миколаївська область','UA-51':'Одеська область','UA-53':'Полтавська область',
  'UA-56':'Рівненська область','UA-59':'Сумська область','UA-61':'Тернопільська область',
  'UA-63':'Харківська область','UA-65':'Херсонська область','UA-68':'Хмельницька область',
- 'UA-71':'Черкаська область','UA-73':'Чернівецька область','UA-74':'Чернігівська область',
+ 'UA-71':'Черкаська область','UA-73':'Чернівецька область','UA-77':'Чернівецька область','UA-74':'Чернігівська область',
 };
 function alertRegionName(props){
  props = props || {};
@@ -92,9 +92,45 @@ const x2lon=(x,z)=>x/(TS*2**z)*360-180;
 const y2lat=(y,z)=>{const n=Math.PI-2*Math.PI*y/(TS*2**z);return 180/Math.PI*Math.atan(0.5*(Math.exp(n)-Math.exp(-n)));};
 const w8=(lo,la)=>[lon2x(lo,Z8),lat2y(la,Z8)];
 
+/* ═════ геометрія для дорахунку позиції ═════ */
+const R_KM=6371,rad=n=>n*Math.PI/180,deg=n=>n*180/Math.PI;
+function haversineKm(a,b){
+  const dLat=rad(b.lat-a.lat),dLon=rad(b.lon-a.lon);
+  const x=Math.sin(dLat/2)**2+Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dLon/2)**2;
+  return 2*R_KM*Math.asin(Math.sqrt(Math.min(1,x)));
+}
+function bearingTo(a,b){
+  const y=Math.sin(rad(b.lon-a.lon))*Math.cos(rad(b.lat));
+  const x=Math.cos(rad(a.lat))*Math.sin(rad(b.lat))-Math.sin(rad(a.lat))*Math.cos(rad(b.lat))*Math.cos(rad(b.lon-a.lon));
+  return (deg(Math.atan2(y,x))+360)%360;
+}
+function destPoint(a,bearing,km){
+  const d=km/R_KM,b=rad(bearing),lat=rad(a.lat),lon=rad(a.lon);
+  const lat2=Math.asin(Math.sin(lat)*Math.cos(d)+Math.cos(lat)*Math.sin(d)*Math.cos(b));
+  const lon2=lon+Math.atan2(Math.sin(b)*Math.sin(d)*Math.cos(lat),Math.cos(d)-Math.sin(lat)*Math.sin(lat2));
+  return {lat:deg(lat2),lon:((deg(lon2)+540)%360)-180};
+}
+
 /* ═════ стан ═════ */
 const DEF={size:1,labels:true,alarmFill:true,frontLine:true,dim:true,sound:false};
+const SETTINGS_KEY='fw_settings';
 const S={...DEF,off:new Set()};
+function loadSettings(){
+  try{
+    const raw=JSON.parse(localStorage.getItem(SETTINGS_KEY)||'null');
+    if(!raw||typeof raw!=='object')return;
+    for(const k of ['labels','alarmFill','frontLine','dim','sound']) if(typeof raw[k]==='boolean')S[k]=raw[k];
+    if(Number.isFinite(raw.size))S.size=Math.min(2,Math.max(.5,raw.size));
+    if(Array.isArray(raw.off))S.off=new Set(raw.off.filter(id=>TYPES.some(t=>t.id===id)));
+  }catch{}
+}
+function saveSettings(){
+  try{localStorage.setItem(SETTINGS_KEY,JSON.stringify({labels:S.labels,alarmFill:S.alarmFill,frontLine:S.frontLine,dim:S.dim,sound:S.sound,size:S.size,off:[...S.off]}));}catch{}
+}
+/* Час сервера: позиції рахуємо від нього, а не від локального годинника. */
+let serverSkew=0;
+const serverNow=()=>Date.now()+serverSkew;
+function noteServerTime(value){const n=Number(value);if(Number.isFinite(n)&&n>0)serverSkew=n-Date.now();}
 const view={lat:48.55,lon:31.4,zoom:6.1};
 const MINZ=5,MAXZ=11;
 let base='osm',tileErr=0,targets=[],levels=new Map(),selectedTarget=null,summaryDirty=true;
@@ -103,32 +139,83 @@ let markerStatus=null;
 document.addEventListener('fw:markers',e=>{ markerStatus=markerStatus||document.querySelector('#clock'); if(markerStatus) markerStatus.title=e.detail?'Зв’язок із сервером маркерів':'Немає зв’язку із сервером маркерів'; markerStatus?.closest('.stamp')?.classList.toggle('offline',!e.detail); const status=document.querySelector('#streamStatus'); if(status) status.textContent=e.detail?'реальні дані':'немає зв’язку'; });
 const markerState=new Map();
 let markerSocket=null, markerReconnect=0, markerConnected=false;
+/* Діагностика з консолі: window.__fw.targets / window.__fw.select(id). */
+window.__fw={view,S,markerState,get targets(){return targets},get size(){return mapSize},
+  select(id){selectedTarget=targets.find(t=>t.real&&t.markerId===id)||null;summaryDirty=true;renderTargets(true);return selectedTarget?.markerId||null;}};
 function markerType(type){
   const s=String(type||'').toLowerCase();
-  if(/рак|missile|балист|баліст|крилат|іскандер/.test(s)) return TYPES.find(t=>t.role==='msl')||TYPES[0];
-  if(/каб|бомб/.test(s)) return TYPES.find(t=>t.id==='kab')||TYPES[0];
+  if(/баліст|баллист|іскандер|кинжал|кінжал|циркон|кн-?2[34]/.test(s)) return TYPES.find(t=>t.id==='ball')||TYPES[0];
+  if(/бандерол|banderol/.test(s)) return TYPES.find(t=>t.id==='band')||TYPES[0];
+  if(/рак|missile|крилат|х-?101|калібр/.test(s)) return TYPES.find(t=>t.id==='x101')||TYPES[0];
+  if(/каб|бомб|фаб|умпк/.test(s)) return TYPES.find(t=>t.id==='kab')||TYPES[0];
+  if(/реактив/.test(s)) return TYPES.find(t=>t.id==='jetuav')||TYPES[0];
+  if(/розвід|орлан|zala|supercam|мерлін/.test(s)) return TYPES.find(t=>t.id==='recon')||TYPES[0];
+  if(/молнія|молния/.test(s)) return TYPES.find(t=>t.id==='molnia')||TYPES[0];
+  if(/fpv/.test(s)) return TYPES.find(t=>t.id==='fpv')||TYPES[0];
   return TYPES.find(t=>t.id==='shahed')||TYPES[0];
 }
+function markerPosition(marker){ return marker?.pos || marker?.position || null; }
 function markerTarget(marker){
   const t=markerType(marker.type);
-  return { real:true, markerId:marker.id, marker:t, t, lo:marker.position.lon, la:marker.position.lat,
-    hd:Number.isFinite(marker.bearing)?marker.bearing:0, sp:Number.isFinite(marker.speedKmh)?marker.speedKmh:0,
-    targetLo:marker.position.lon, targetLa:marker.position.lat, lastConfirmedAt:marker.lastSeenAt, confirmedLo:marker.position.lon, confirmedLa:marker.position.lat,
-    wx:lon2x(marker.position.lon,Z8), wy:lat2y(marker.position.lat,Z8), cos:Math.cos((marker.bearing||0)*Math.PI/180), sin:Math.sin((marker.bearing||0)*Math.PI/180),
+  const pos=markerPosition(marker);
+  const at=Number(marker.serverTime||marker.t0)||Date.now();
+  const dest=marker.destination||null;
+  const bearing=Number.isFinite(marker.bearing)?marker.bearing:0;
+  return { real:true, markerId:marker.id, marker, markerType:marker.type, t,
+    count:Math.max(1,Number(marker.count)||1), lost:marker.status==='lost', estimated:Boolean(marker.estimated), approx:Boolean(marker.approx),
+    lo:pos.lon, la:pos.lat, anchorLo:pos.lon, anchorLa:pos.lat, anchorAt:at,
+    dest:dest&&Number.isFinite(dest.lat)&&Number.isFinite(dest.lon)?{lat:dest.lat,lon:dest.lon,label:dest.label||null}:null,
+    route:((marker.route||marker.history)||[]).filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon)),
+    hd:bearing, sp:Number.isFinite(marker.speedKmh)?marker.speedKmh:0,
+    wx:lon2x(pos.lon,Z8), wy:lat2y(pos.lat,Z8),
+    cos:Math.cos(bearing*Math.PI/180), sin:Math.sin(bearing*Math.PI/180),
     born:performance.now() };
 }
 function syncMarkerTarget(marker){
+  const pos=markerPosition(marker);
+  if(!pos)return null;
   const existing=targets.find(t=>t.real&&t.markerId===marker.id);
-  if(existing){ existing.marker=marker; existing.t=markerType(marker.type); existing.confirmedLo=marker.position.lon; existing.confirmedLa=marker.position.lat; existing.lastConfirmedAt=marker.lastSeenAt; existing.targetLo=marker.position.lon; existing.targetLa=marker.position.lat; existing.hd=Number.isFinite(marker.bearing)?marker.bearing:existing.hd; existing.sp=Number.isFinite(marker.speedKmh)?marker.speedKmh:0; return; }
-  targets.push(markerTarget(marker));
+  if(existing){
+    const bearing=Number.isFinite(marker.bearing)?marker.bearing:existing.hd;
+    const dest=marker.destination||null;
+    existing.marker=marker; existing.markerType=marker.type; existing.t=markerType(marker.type);
+    existing.count=Math.max(1,Number(marker.count)||1);
+    existing.lost=marker.status==='lost';
+    existing.estimated=Boolean(marker.estimated);
+    existing.approx=Boolean(marker.approx);
+    existing.anchorLo=pos.lon; existing.anchorLa=pos.lat;
+    existing.anchorAt=Number(marker.serverTime||marker.t0)||Date.now();
+    existing.dest=dest&&Number.isFinite(dest.lat)&&Number.isFinite(dest.lon)?{lat:dest.lat,lon:dest.lon,label:dest.label||null}:null;
+    existing.route=((marker.route||marker.history)||[]).filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon));
+    existing.hd=bearing; existing.sp=Number.isFinite(marker.speedKmh)?marker.speedKmh:existing.sp;
+    return existing;
+  }
+  const tg=markerTarget(marker);
+  targets.push(tg);
+  if(!tg.lost&&S.sound&&tg.t.role==='msl')beep(tg.t.id==='ball'?520:380);
+  return tg;
 }
 function removeMarker(id){ const i=targets.findIndex(t=>t.real&&t.markerId===id); if(i>=0){if(selectedTarget===targets[i])selectedTarget=null;targets.splice(i,1);summaryDirty=true;} markerState.delete(id); }
-function replaceMarkers(markers){ for(const target of targets.filter(t=>t.real)) removeMarker(target.markerId); for(const marker of markers||[]){markerState.set(marker.id,marker);if(marker.status!=='lost')syncMarkerTarget(marker);} summaryDirty=true;renderTargets(true); }
+function replaceMarkers(markers){ for(const target of targets.filter(t=>t.real)) removeMarker(target.markerId); for(const marker of markers||[]){markerState.set(marker.id,marker);syncMarkerTarget(marker);} summaryDirty=true;renderTargets(true); }
 function connectMarkers(){
   const url=(location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/markers';
   markerSocket=new WebSocket(url);
   markerSocket.onopen=()=>{markerConnected=true;markerReconnect=0;document.dispatchEvent(new CustomEvent('fw:markers',{detail:true}));};
-  markerSocket.onmessage=(e)=>{try{const m=JSON.parse(e.data);if(m.type==='marker:snapshot')replaceMarkers(m.markers);else if(m.type==='marker:delete')removeMarker(m.id);else if(m.marker){markerState.set(m.marker.id,m.marker);if(m.marker.status==='lost')removeMarker(m.marker.id);else syncMarkerTarget(m.marker);summaryDirty=true;renderTargets(true);}}catch(error){console.warn('[markers] invalid event',error);}};
+  markerSocket.onmessage=(e)=>{
+    try{
+      const m=JSON.parse(e.data);
+      noteServerTime(m.serverTime);
+      if(m.type==='marker:snapshot')replaceMarkers(m.markers);
+      else if(m.type==='marker:delete')removeMarker(m.id);
+      else if(m.marker){
+        if(!m.marker.route&&Array.isArray(m.marker.history))m.marker.route=m.marker.history;
+        if(m.marker.serverTime==null)m.marker.serverTime=m.serverTime;
+        markerState.set(m.marker.id,m.marker);
+        syncMarkerTarget(m.marker);
+        summaryDirty=true;renderTargets(true);
+      }
+    }catch(error){console.warn('[markers] invalid event',error);}
+  };
   markerSocket.onclose=()=>{markerConnected=false;document.dispatchEvent(new CustomEvent('fw:markers',{detail:false}));setTimeout(connectMarkers,Math.min(30000,1000*2**markerReconnect++));};
   markerSocket.onerror=()=>{try{markerSocket.close();}catch{}};
 }
@@ -728,8 +815,60 @@ function paintTargets(){
 
   const scale=2**(view.zoom-Z8);
   const ox=mapSize.w/2-lon2x(view.lon,Z8)*scale,oy=mapSize.h/2-lat2y(view.lat,Z8)*scale;
+  const sx=lo=>lon2x(lo,Z8)*scale+ox, sy=la=>lat2y(la,Z8)*scale+oy;
   const px=Math.round(30*S.size),margin=px;
   let selectedX=0,selectedY=0,selectedVisible=false;
+
+  /* Шлейф і пунктир до точки призначення — під іконками. */
+  for(const tg of targets){
+    if(S.off.has(tg.t.id))continue;
+    if(!tg.real)continue;
+    targetCtx.globalAlpha=tg.lost?.38:.62;
+    const trail=tg.route.slice(-10);
+    if(trail.length){
+      targetCtx.beginPath();
+      let started=false;
+      for(const point of trail){
+        const x=sx(point.lon),y=sy(point.lat);
+        if(!started){targetCtx.moveTo(x*targetDpr,y*targetDpr);started=true;}
+        else targetCtx.lineTo(x*targetDpr,y*targetDpr);
+      }
+      targetCtx.lineTo(sx(tg.lo)*targetDpr,sy(tg.la)*targetDpr);
+      targetCtx.strokeStyle=tg.t.c;
+      targetCtx.lineWidth=Math.max(1,1.15*targetDpr);
+      targetCtx.setLineDash([]);
+      targetCtx.stroke();
+      for(const point of trail){
+        targetCtx.beginPath();
+        targetCtx.arc(sx(point.lon)*targetDpr,sy(point.lat)*targetDpr,1.7*targetDpr,0,Math.PI*2);
+        targetCtx.fillStyle=tg.t.c;targetCtx.fill();
+      }
+    }
+    if(tg.dest){
+      const dx=sx(tg.dest.lon),dy=sy(tg.dest.lat);
+      targetCtx.beginPath();
+      targetCtx.moveTo(sx(tg.lo)*targetDpr,sy(tg.la)*targetDpr);
+      targetCtx.lineTo(dx*targetDpr,dy*targetDpr);
+      targetCtx.strokeStyle=tg.t.c;
+      targetCtx.lineWidth=Math.max(1,1.05*targetDpr);
+      targetCtx.setLineDash([5*targetDpr,5*targetDpr]);
+      targetCtx.stroke();
+      targetCtx.setLineDash([]);
+      targetCtx.beginPath();
+      targetCtx.arc(dx*targetDpr,dy*targetDpr,2.6*targetDpr,0,Math.PI*2);
+      targetCtx.strokeStyle=tg.t.c;
+      targetCtx.lineWidth=1.4*targetDpr;
+      targetCtx.stroke();
+      if(S.labels&&view.zoom>=7&&tg.dest.label){
+        targetCtx.globalAlpha=.85;
+        targetCtx.font='600 '+(11*targetDpr).toFixed(0)+'px Onest,system-ui,sans-serif';
+        targetCtx.fillStyle='#1d1d1b';
+        targetCtx.textAlign='center';
+        targetCtx.fillText(tg.dest.label,dx*targetDpr,dy*targetDpr-6*targetDpr);
+      }
+    }
+    targetCtx.globalAlpha=1;
+  }
 
   for(const tg of targets){
     if(S.off.has(tg.t.id))continue;
@@ -738,8 +877,34 @@ function paintTargets(){
     if(x<-margin||x>mapSize.w+margin||y<-margin||y>mapSize.h+margin)continue;
     const icon=targetIcons.get(tg.t.id);if(!icon)continue;
     const cos=tg.cos*targetDpr,sin=tg.sin*targetDpr;
+    const baseAlpha=tg.lost?.45:tg.approx?.82:1;
+    if(tg.real&&tg.count>1){
+      // Група: ланцюжок за ведучою ціллю з легким вилянням, щоб не зливалась в одну точку.
+      const tail=Math.min(tg.count,6)-1,gap=px*.78,small=px*.82,t=performance.now()/1600;
+      for(let j=tail;j>=1;j--){
+        const side=Math.sin(t+j*1.9)*px*.18*(j%2?1:-1);
+        const cx=x-tg.sin*gap*j+tg.cos*side, cy=y+tg.cos*gap*j+tg.sin*side;
+        targetCtx.globalAlpha=baseAlpha*(.8-.06*j);
+        targetCtx.setTransform(cos,sin,-sin,cos,cx*targetDpr,cy*targetDpr);
+        targetCtx.drawImage(icon,-small/2,-small/2,small,small);
+      }
+      targetCtx.setTransform(1,0,0,1,0,0);
+    }
+    targetCtx.globalAlpha=baseAlpha;
     targetCtx.setTransform(cos,sin,-sin,cos,x*targetDpr,y*targetDpr);
     targetCtx.drawImage(icon,-px/2,-px/2,px,px);
+    targetCtx.setTransform(1,0,0,1,0,0);
+    targetCtx.globalAlpha=1;
+    if(tg.count>1){
+      const bx=(x+px*.36)*targetDpr,by=(y-px*.36)*targetDpr,r=Math.max(7,8*S.size)*targetDpr;
+      targetCtx.beginPath();targetCtx.arc(bx,by,r,0,Math.PI*2);
+      targetCtx.fillStyle=tg.t.c;targetCtx.fill();
+      targetCtx.strokeStyle='oklch(0.995 0.003 70)';targetCtx.lineWidth=1.3*targetDpr;targetCtx.stroke();
+      targetCtx.fillStyle='#fff';targetCtx.textAlign='center';targetCtx.textBaseline='middle';
+      targetCtx.font='700 '+(10*S.size*targetDpr).toFixed(0)+'px JetBrains Mono,monospace';
+      targetCtx.fillText(String(tg.count),bx,by+.5*targetDpr);
+      targetCtx.textBaseline='alphabetic';
+    }
   }
 
   targetCtx.setTransform(1,0,0,1,0,0);
@@ -749,9 +914,26 @@ function paintTargets(){
     tip.hidden=true;
   }else{
     const label=tip.querySelector('b');if(label.textContent!==selectedTarget.t.n)label.textContent=selectedTarget.t.n;
+    const meta=tip.querySelector('.tt-meta');
+    const speed=selectedTarget.real&&selectedTarget.sp>=1?Math.round(selectedTarget.sp)+' км/год':'швидкість невідома';
+    const hd=selectedTarget.real&&selectedTarget.vh!=null?selectedTarget.vh:selectedTarget.hd;
+    const course=selectedTarget.real&&Number.isFinite(hd)?Math.round(hd)+'°':'курс невідомий';
+    const parts=[speed,course];
+    if(selectedTarget.approx)parts.push('позиція орієнтовна');
+    if(selectedTarget.count>1)parts.push(selectedTarget.count+' цілей');
+    if(selectedTarget.lost)parts.push('втрачено зв’язок');
+    if(selectedTarget.dest?.label)parts.push('курс на '+selectedTarget.dest.label);
+    const text=parts.join(' · ');
+    if(meta.textContent!==text)meta.textContent=text;
     tip.style.setProperty('--tc',selectedTarget.t.c);
-    tip.style.transform='translate3d('+(selectedX+px*.55+5).toFixed(1)+'px,'+(selectedY-11).toFixed(1)+'px,0)';
     tip.hidden=false;
+    const w=tip.offsetWidth,h=tip.offsetHeight;
+    let tx=selectedX+px*.55+5,ty=selectedY-11;
+    if(tx+w>mapSize.w-4)tx=selectedX-px*.55-5-w;
+    if(tx<4)tx=4;
+    if(ty<4)ty=4;
+    if(ty+h>mapSize.h-4)ty=mapSize.h-h-4;
+    tip.style.transform='translate3d('+tx.toFixed(1)+'px,'+ty.toFixed(1)+'px,0)';
   }
 }
 
@@ -768,23 +950,57 @@ function renderTargets(force=false){
   lastTargetPaint=now;paintTargets();
 }
 
-const SPEEDUP=42;let last=performance.now(),lastStep=0;
+const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,TURN_DEG_PER_SEC=90;
+let snapTargetsUntil=0;
+let last=performance.now(),lastStep=0;
 function loop(now){
   requestAnimationFrame(loop);
   if(TARGET_FRAME_MS&&now-lastStep<TARGET_FRAME_MS)return;
   const dt=Math.min(now-last,250);last=now;lastStep=now;
   const hrs=dt/3600000*SPEEDUP;
   for(let i=targets.length-1;i>=0;i--){
-    const tg=targets[i],r=tg.hd*Math.PI/180,cos=Math.cos(r),sin=Math.sin(r);
-    if(tg.real && tg.targetLo != null){
-      tg.lo += (tg.targetLo - tg.lo) * Math.min(1, dt / 1200);
-      tg.la += (tg.targetLa - tg.la) * Math.min(1, dt / 1200);
+    const tg=targets[i];
+    if(tg.real){
+      // Позицію рахуємо від останньої серверної точки в реальному часі.
+      const anchor={lat:tg.anchorLa,lon:tg.anchorLo};
+      const ageH=Math.max(0,serverNow()-tg.anchorAt)/3600000;
+      const travelled=tg.lost||tg.estimated?0:ageH*tg.sp;
+      let pt=anchor,course=tg.hd;
+      if(tg.dest){
+        // До точки призначення — по прямій від бази; далі — по тому ж курсу, не більше 80 км.
+        const dist=haversineKm(anchor,tg.dest);
+        const inbound=dist>0.05?bearingTo(anchor,tg.dest):tg.hd;
+        if(travelled<=dist){ pt=travelled>0?destPoint(anchor,inbound,travelled):anchor; course=inbound; }
+        else{ pt=destPoint(tg.dest,inbound,Math.min(REAL_MAX_OVERSHOOT_KM,travelled-dist)); course=inbound; }
+      }else if(travelled>0){
+        pt=destPoint(anchor,tg.hd,travelled);
+      }
+      if(snapTargetsUntil>now||tg.vh==null){ tg.lo=pt.lon; tg.la=pt.lat; }
+      else{
+        // нова точка від сервера — підтягуємось плавно (~1 с), без стрибка
+        const k=Math.min(1,dt/900);
+        tg.lo+=(pt.lon-tg.lo)*k;
+        tg.la+=(pt.lat-tg.la)*k;
+      }
+      // Курс іконки повертається плавно: не більше TURN_DEG_PER_SEC.
+      if(tg.vh==null||snapTargetsUntil>now) tg.vh=course;
+      else{
+        let delta=((course-tg.vh+540)%360)-180;
+        const maxTurn=TURN_DEG_PER_SEC*dt/1000;
+        delta=Math.max(-maxTurn,Math.min(maxTurn,delta));
+        tg.vh=(tg.vh+delta+360)%360;
+      }
+    }else{
+      const r=tg.hd*Math.PI/180,cos=Math.cos(r),sin=Math.sin(r);
+      tg.la+=cos*tg.sp*hrs/111;
+      tg.lo+=sin*tg.sp*hrs/(111*Math.cos(tg.la*Math.PI/180));
+      tg.hd+=Math.sin(now/2600+i)*0.028*(dt/16.667);
     }
-    tg.la+=cos*tg.sp*hrs/111;
-    tg.lo+=sin*tg.sp*hrs/(111*Math.cos(tg.la*Math.PI/180));
-    tg.hd+=Math.sin(now/2600+i)*0.028*(dt/16.667);
-    tg.wx=lon2x(tg.lo,Z8);tg.wy=lat2y(tg.la,Z8);tg.cos=cos;tg.sin=sin;
-    if(tg.lo<21||tg.lo>41.4||tg.la<43.4||tg.la>53.2||now-tg.born>210000){
+    const r=(tg.real&&tg.vh!=null?tg.vh:tg.hd)*Math.PI/180;
+    tg.cos=Math.cos(r);tg.sin=Math.sin(r);
+    tg.wx=lon2x(tg.lo,Z8);tg.wy=lat2y(tg.la,Z8);
+    const expired=!tg.real&&now-tg.born>210000;
+    if(tg.lo<21||tg.lo>41.4||tg.la<43.4||tg.la>53.2||expired){
       if(selectedTarget===tg)selectedTarget=null;
       targets.splice(i,1);summaryDirty=true;
     }
@@ -793,13 +1009,14 @@ function loop(now){
 }
 
 /* ═════ тривоги — реальні дані з alerts.in.ua ═════ */
-const dur=t=>{const s=(Date.now()-t)/1000|0;return pad(s/60)+':'+pad(s%60);};
+const dur=t=>{const s=Math.max(0,(Date.now()-t)/1000|0),h=s/3600|0;
+  return h>=1?pad(h)+':'+pad((s%3600)/60)+':'+pad(s%60):pad(s/60)+':'+pad(s%60);};
 
 
 
 
 function tickAlarms(){
-  $$('#aList .st[data-s]').forEach(e=>e.textContent=dur(+e.dataset.s));
+  $$('#aList .st [data-s]').forEach(e=>e.textContent='· '+dur(+e.dataset.s));
   const active=getAlerts();
   const times=[...active.values()].filter(a=>a.level === 'oblast').map(a=>a.startedAt.getTime()).sort((a,b)=>a-b);
   $('#aLong').textContent=times.length?'найдовша '+dur(times[0]):'';
@@ -862,7 +1079,7 @@ function renderAlarmPanel(){
             <li class="on" data-level="${level}" data-go="${esc(o.title)}">
               <span class="fl"></span>
               <span class="nm">${esc(o.title)}</span>
-              <span class="st">${label}</span>
+              <span class="st">${label} <span class="mono" data-s="${o.startedAt ? o.startedAt.getTime() : Date.now()}"></span></span>
             </li>
           `;
         }).join('')
@@ -894,11 +1111,13 @@ async function pollAlerts(){
  }
 
  const err=getError();
- if(err){
  const badge=$('#apiState');
- if(badge)badge.textContent=err==='token'?'ТОКЕН':err==='ratelimit'?'ЛІМІТ':'ОФЛАЙН';
- if(err==='token'||err==='ratelimit')console.warn('[alerts]',err);
+ if(badge){
+   if(err) badge.textContent=err==='token'?'ТОКЕН':err==='ratelimit'?'ЛІМІТ':'ОФЛАЙН';
+   else badge.textContent='ONLINE';
+   badge.dataset.state=err||'ok';
  }
+ if(err==='token'||err==='ratelimit')console.warn('[alerts]',err);
 
   const {started}=diffAlarms();
   if(S.sound&&started.length)beep(300);
@@ -939,6 +1158,7 @@ function sync(){
   $('#rSize').value=S.size;
   $('#vSize').textContent=S.size.toFixed(1).replace('.',',')+'×';
   if(selectedTarget&&S.off.has(selectedTarget.t.id))selectedTarget=null;
+  saveSettings();
   summaryDirty=true;renderTargets(true);paintAlarms();
 }
 let toastT;
@@ -1044,9 +1264,10 @@ document.addEventListener('click',e=>{
   if(e.target.id==='dSupport')$('#dSupport').close();
 });
 $('#rSize').addEventListener('input',e=>{S.size=+e.target.value;
-  $('#vSize').textContent=S.size.toFixed(1).replace('.',',')+'×';renderTargets(true);});
+  $('#vSize').textContent=S.size.toFixed(1).replace('.',',')+'×';saveSettings();renderTargets(true);});
 
 /* ═════ СТАРТ ═════ */
+loadSettings();
 measureMap();
 await Promise.all([loadMapData(),loadTargetIcons()]);
 
@@ -1072,7 +1293,7 @@ new ResizeObserver(()=>{
 }).observe($('#mapwrap'));
 
 setInterval(() => {
-  $('#clock').textContent = hhmm(new Date());
+  $('#clock').textContent = hhmm(new Date(serverNow()));
   tickAlarms();
 }, 1000);
 
@@ -1084,7 +1305,11 @@ if (demoMode) setInterval(() => {
 setInterval(pollAlerts, 30_000);
 
 document.addEventListener('visibilitychange', () => {
-  if (!document.hidden) pollAlerts();
+  if (!document.hidden) {
+    // після повернення на вкладку цілі стають на місце одразу, а не «пролітають» мапою
+    snapTargetsUntil = performance.now() + 1500;
+    pollAlerts();
+  }
 });
 
 requestAnimationFrame(loop);

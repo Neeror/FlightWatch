@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import { createState, processAlarm, processIngest, serializeMarkers } from './telegram-ingest/marker-tracker.mjs';
+import { createState, processAlarm, processIngest, serializeContext, serializeMarkers } from './telegram-ingest/marker-tracker.mjs';
 
 const enc = new TextEncoder();
 
@@ -40,8 +40,10 @@ export async function verifyToken(token, secret) {
 }
 
 async function sameSecret(received, expected) {
+  // Порожній або не заданий секрет ніколи не авторизує запит.
+  if (!expected || String(expected).length < 16 || !received) return false;
   const a = enc.encode(String(received || '')), b = enc.encode(String(expected || ''));
-  const macKey = await key(expected || 'missing');
+  const macKey = await key(expected);
   const [x, y] = await Promise.all([
     crypto.subtle.sign('HMAC', macKey, a),
     crypto.subtle.sign('HMAC', macKey, b),
@@ -52,15 +54,33 @@ async function sameSecret(received, expected) {
   return diff === 0;
 }
 
-const MAX_INGEST_BYTES = 16 * 1024;
+const ALERTS_ALLOWED = new Set([
+  'alerts/active.json',
+  'iot/active_air_raid_alerts_by_oblast.json',
+  'iot/active_air_raid_alerts.json',
+]);
+const ALERTS_CACHE_SEC = 10;
+
+const MAX_INGEST_BYTES = 48 * 1024;
 const UA_BOUNDS = { minLat: 43, maxLat: 53.5, minLon: 21, maxLon: 41.5 };
+function sameOrigin(origin, url) {
+  if (!origin) return true;
+  try { return new URL(origin).origin === url.origin; } catch { return false; }
+}
+const validPoint = (p) => {
+  const lat = Number(p?.lat ?? p?.latitude), lon = Number(p?.lon ?? p?.longitude ?? p?.lng);
+  return Number.isFinite(lat) && Number.isFinite(lon) && lat >= UA_BOUNDS.minLat && lat <= UA_BOUNDS.maxLat && lon >= UA_BOUNDS.minLon && lon <= UA_BOUNDS.maxLon;
+};
 function validIngestPayload(payload) {
   if (!payload || typeof payload !== 'object' || !payload.ai || !Array.isArray(payload.ai.targets)) return false;
   return payload.ai.targets.every((target) => {
-    const p = target.coordinates || target.position || target;
-    if (!p || (p.lat == null && p.latitude == null) || (p.lon == null && p.longitude == null && p.lng == null)) return true;
-    const lat = Number(p.lat ?? p.latitude), lon = Number(p.lon ?? p.longitude ?? p.lng);
-    return Number.isFinite(lat) && Number.isFinite(lon) && lat >= UA_BOUNDS.minLat && lat <= UA_BOUNDS.maxLat && lon >= UA_BOUNDS.minLon && lon <= UA_BOUNDS.maxLon;
+    const p = target.coordinates || target.position;
+    const dest = target.destination_coordinates || target.destination;
+    if (p && !validPoint(p)) return false;
+    if (dest && !validPoint(dest)) return false;
+    if (Array.isArray(target.route_coordinates) && target.route_coordinates.length > 16) return false;
+    if (Array.isArray(target.route_coordinates) && !target.route_coordinates.every(validPoint)) return false;
+    return true;
   });
 }
 
@@ -81,21 +101,42 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
 
-    // ── проксі alerts.in.ua ───────────────────────────────────────
-    if (url.pathname.startsWith('/api/alerts')) {
-      const apiPath = url.pathname.replace('/api/alerts', '') || '/alerts/active.json';
-      const headers = { Authorization: `Bearer ${env.ALERTS_TOKEN}` };
-      const ims = request.headers.get('If-Modified-Since');
-      if (ims) headers['If-Modified-Since'] = ims;
+    // ── проксі alerts.in.ua (тільки білий список, з коротким edge-кешем) ──
+    if (url.pathname === '/api/alerts' || url.pathname.startsWith('/api/alerts/')) {
+      if (request.method !== 'GET' && request.method !== 'HEAD') return json({ error: 'method not allowed' }, 405);
+      const apiPath = url.pathname.replace(/^\/api\/alerts\/?/, '') || 'alerts/active.json';
+      if (!ALERTS_ALLOWED.has(apiPath)) return json({ error: 'not found' }, 404);
+      if (!env.ALERTS_TOKEN) return json({ error: 'alerts not configured' }, 500);
 
-      const r = await fetch(`https://api.alerts.in.ua/v1${apiPath}`, { headers });
-      return new Response(r.status === 304 ? null : await r.text(), {
-        status: r.status,
-        headers: {
-          'Content-Type': 'application/json; charset=utf-8',
-          'Last-Modified': r.headers.get('Last-Modified') || '',
-          'Cache-Control': 'no-store',
-        },
+      const cache = caches.default;
+      const cacheKey = new Request(`https://alerts-cache.local/${apiPath}`);
+      let cached = await cache.match(cacheKey);
+      if (!cached) {
+        let r;
+        try {
+          r = await fetch(`https://api.alerts.in.ua/v1/${apiPath}`, {
+            headers: { Authorization: `Bearer ${env.ALERTS_TOKEN}` },
+            signal: AbortSignal.timeout(8_000),
+          });
+        } catch {
+          return json({ error: 'upstream unavailable' }, 502);
+        }
+        if (!r.ok) return json({ error: 'upstream error', status: r.status }, r.status === 429 ? 429 : 502);
+        cached = new Response(await r.text(), {
+          headers: {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Last-Modified': r.headers.get('Last-Modified') || new Date().toUTCString(),
+            'Cache-Control': `max-age=${ALERTS_CACHE_SEC}`,
+          },
+        });
+        await cache.put(cacheKey, cached.clone());
+      }
+      const lastModified = cached.headers.get('Last-Modified') || '';
+      const ims = request.headers.get('If-Modified-Since');
+      const notModified = ims && lastModified && Date.parse(ims) >= Date.parse(lastModified);
+      return new Response(notModified || request.method === 'HEAD' ? null : cached.body, {
+        status: notModified ? 304 : 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Last-Modified': lastModified, 'Cache-Control': 'no-store' },
       });
     }
 
@@ -111,10 +152,18 @@ export default {
       return env.MARKERS.get(env.MARKERS.idFromName('global')).fetch('https://markers/ingest', { method: 'POST', body: JSON.stringify(payload), headers: { 'Content-Type': 'application/json' } });
     }
 
+    if (url.pathname === '/ingest/context') {
+      if (!await sameSecret((request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, ''), env.INGEST_SECRET)) return json({ error: 'unauthorized' }, 401);
+      const channel = url.searchParams.get('channel') || '';
+      const limit = Math.min(20, Math.max(1, Number(url.searchParams.get('limit') || 12)));
+      const target = new URL(`https://markers/context?channel=${encodeURIComponent(channel)}&limit=${limit}`);
+      return env.MARKERS.get(env.MARKERS.idFromName('global')).fetch(target);
+    }
+
     if (url.pathname === '/api/markers') {
       if (request.headers.get('Upgrade') !== 'websocket') return json({ error: 'expected websocket' }, 426);
       const origin = request.headers.get('Origin');
-      if (origin && new URL(origin).origin !== url.origin) return json({ error: 'forbidden' }, 403);
+      if (!sameOrigin(origin, url)) return json({ error: 'forbidden' }, 403);
       return env.MARKERS.get(env.MARKERS.idFromName('global')).fetch(request);
     }
 
@@ -144,6 +193,8 @@ export default {
     if (url.pathname === '/api/presence') {
   if (!env.PRESENCE) return json({ error: 'presence not configured' }, 500);
   if (request.headers.get('Upgrade') !== 'websocket') return json({ error: 'expected websocket' }, 426);
+  const origin = request.headers.get('Origin');
+  if (!sameOrigin(origin, url)) return json({ error: 'forbidden' }, 403);
   return env.PRESENCE.get(env.PRESENCE.idFromName('global')).fetch(request);
 }
 
@@ -171,27 +222,43 @@ export class MarkerState extends DurableObject {
     const url = new URL(request.url);
     if (url.pathname === '/ingest') {
       const payload = await request.json();
-      const result = processIngest(await this.load(), payload);
+      const now = Date.now();
+      const result = processIngest(await this.load(), payload, now);
       await this.save(result.state, result.nextAlarmAt);
       for (const log of result.logs) console.warn('[markers]', log);
-      for (const item of result.events) this.broadcast(item);
+      for (const item of result.events) this.broadcast(this.serializeEvent(item, now));
       return json({ ok: true, events: result.events.length });
+    }
+    if (url.pathname === '/context') {
+      const markers = serializeContext(await this.load(), {
+        channelId: url.searchParams.get('channel') || '',
+        limit: Number(url.searchParams.get('limit') || 12),
+        now: Date.now(),
+      });
+      return json({ markers, serverTime: Date.now() });
     }
     if (request.headers.get('Upgrade') !== 'websocket') return json({ error: 'expected websocket' }, 426);
     if (this.ctx.getWebSockets().length >= 500) return json({ error: 'too many connections' }, 503);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);
-    server.send(JSON.stringify({ type: 'marker:snapshot', markers: serializeMarkers(await this.load()) }));
+    const now = Date.now();
+    server.send(JSON.stringify({ type: 'marker:snapshot', serverTime: now, markers: serializeMarkers(await this.load(), now) }));
     return new Response(null, { status: 101, webSocket: client });
   }
   broadcast(message) {
-    const raw = JSON.stringify(message);
+    const raw = JSON.stringify({ ...message, serverTime: Date.now() });
     for (const ws of this.ctx.getWebSockets()) { try { ws.send(raw); } catch {} }
   }
+  serializeEvent(item, now) {
+    if (!item?.marker) return item;
+    const [marker] = serializeMarkers({ markers: { [item.marker.id]: item.marker } }, now);
+    return { ...item, marker };
+  }
   async alarm() {
-    const result = processAlarm(await this.load());
+    const now = Date.now();
+    const result = processAlarm(await this.load(), now);
     await this.save(result.state, result.nextAlarmAt);
-    for (const item of result.events) this.broadcast(item);
+    for (const item of result.events) this.broadcast(this.serializeEvent(item, now));
   }
   webSocketMessage() {}
   webSocketClose() {}
@@ -201,6 +268,7 @@ export class MarkerState extends DurableObject {
 export class Presence extends DurableObject {
   async fetch(request) {
     if (new URL(request.url).pathname === '/count') return json({ online: this.online() });
+    if (this.ctx.getWebSockets().length >= 2_000) return json({ error: 'too many connections' }, 503);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);   // hibernation: не жере CPU між подіями
     this.push();

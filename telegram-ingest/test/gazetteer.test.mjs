@@ -11,6 +11,8 @@ const entries = [
   { name: 'Цимбалів яр(Житомирський район)', coords: [50.11, 28.01], region: 'Житомирська область' },
   { name: 'Цимбалів яр(Інший район)', coords: [51, 29], region: 'Житомирська область' },
   { name: 'Київ', coords: [50.45, 30.52], region: 'Київська область' },
+  { name: 'Михайло-Лукашеве(Запорізький район)', coords: [47.9356, 35.6517], region: 'Запорізька область' },
+  { name: 'Мала Лепетиха(Каховський район)', coords: [47.2, 33.9], region: 'Херсонська область' },
 ];
 
 test('region mapping is explicit and covers every cities group', () => assert.equal(cities.length, REGION_BY_GROUP_INDEX.length));
@@ -23,3 +25,13 @@ test('ambiguous name without region rejected', () => assert.equal(resolveTarget(
 test('unknown name rejected', () => assert.equal(resolveTarget({ location_name: 'Невідоме місце' }, entries).reason, 'not-found'));
 test('empty name rejected', () => assert.equal(resolveTarget({ location_name: '' }, entries).reason, 'empty-name'));
 test('production catalog is loaded from exported locations data', () => assert.ok(GAZETTEER.length > 1000));
+test('initials resolve to a settlement in the region', () => {
+  assert.equal(findLocation('М. Л', 'Запорізька область', entries).entry.name, 'Михайло-Лукашеве(Запорізький район)');
+});
+test('initials tie is resolved by the nearest known point', () => {
+  const found = findLocation('М. Л', null, entries, { near: { lat: 47.9, lon: 35.6 } });
+  assert.equal(found.entry.name, 'Михайло-Лукашеве(Запорізький район)');
+});
+test('a wrong region still falls back to the national catalog', () => {
+  assert.equal(findLocation('Київ', 'Сумська область', entries).ok, true);
+});

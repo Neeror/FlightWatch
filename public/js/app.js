@@ -62,16 +62,17 @@ function alertRegionName(props){
  return ADM1_ISO_TO_ALERT[iso] || GEO_TO_ALERT[props.shapeName] || '';
 }
 const TYPES=[
-  {id:'shahed',cat:'БПЛА',n:'Ударний БпЛА',f:'shahed.svg',c:'#2f2f2f',role:'uav',sp:[150,195],alt:[600,2600]},
-  {id:'jetuav',cat:'БПЛА',n:'Реактивний БпЛА',f:'Geran-4 Seekersayt.svg',c:'#4a4a4a',role:'uav',sp:[430,560],alt:[1500,4200]},
-  {id:'recon',cat:'БПЛА',n:'Розвідувальний БпЛА',f:'orion.svg',c:'#8d8f84',role:'uav',sp:[110,155],alt:[1200,3200]},
-  {id:'molnia',cat:'БПЛА',n:'БпЛА «Молнія»',f:'Molnia.svg',c:'#b98d4c',role:'uav',sp:[120,165],alt:[200,800]},
-  {id:'fpv',cat:'БПЛА',n:'FPV дрон',f:'FPV.svg',c:'#2c3134',role:'uav',sp:[80,130],alt:[80,400]},
-  {id:'x101',cat:'РАКЕТИ',n:'Крилата ракета',f:'x-101.svg',c:'#00c9cc',role:'msl',sp:[720,890],alt:[50,300]},
-  {id:'band',cat:'РАКЕТИ',n:'Ракета «Бандероль»',f:'Banderolsayt.svg',c:'#e02020',role:'msl',sp:[520,620],alt:[100,500]},
-  {id:'ball',cat:'РАКЕТИ',n:'Балістика',f:'Iskander.svg',c:'#6b6b3a',role:'msl',sp:[2400,3800],alt:[9000,45000]},
-  {id:'kab',cat:'ІНШЕ',n:'КАБ',f:'KAB.svg',c:'#5d6b48',role:'kab',sp:[600,800],alt:[1500,6000]},
-  {id:'unknown',cat:'ІНШЕ',n:'Невідома ціль',f:'unknown.svg',c:'#6e6e6e',role:'uav',sp:[150,195],alt:[500,3000],noDemo:true}
+  /* nose — куди дивиться ніс у самому SVG (° за годинниковою від верху); при завантаженні вирівнюємо носом угору */
+  {id:'shahed',cat:'БПЛА',n:'Ударний БпЛА',f:'shahed.svg',c:'#2f2f2f',role:'uav',sp:[150,195],alt:[600,2600],nose:45},
+  {id:'jetuav',cat:'БПЛА',n:'Реактивний БпЛА',f:'Geran-4 Seekersayt.svg',c:'#4a4a4a',role:'uav',sp:[430,560],alt:[1500,4200],nose:45},
+  {id:'recon',cat:'БПЛА',n:'Розвідувальний БпЛА',f:'orion.svg',c:'#8d8f84',role:'uav',sp:[110,155],alt:[1200,3200],nose:45},
+  {id:'molnia',cat:'БПЛА',n:'БпЛА «Молнія»',f:'Molnia.svg',c:'#b98d4c',role:'uav',sp:[120,165],alt:[200,800],nose:45},
+  {id:'fpv',cat:'БПЛА',n:'FPV дрон',f:'FPV.svg',c:'#2c3134',role:'uav',sp:[80,130],alt:[80,400],nose:45},
+  {id:'x101',cat:'РАКЕТИ',n:'Крилата ракета',f:'x-101.svg',c:'#00c9cc',role:'msl',sp:[720,890],alt:[50,300],nose:0},
+  {id:'band',cat:'РАКЕТИ',n:'Ракета «Бандероль»',f:'Banderolsayt.svg',c:'#e02020',role:'msl',sp:[520,620],alt:[100,500],nose:45},
+  {id:'ball',cat:'РАКЕТИ',n:'Балістика',f:'Iskander.svg',c:'#6b6b3a',role:'msl',sp:[2400,3800],alt:[9000,45000],nose:45},
+  {id:'kab',cat:'ІНШЕ',n:'КАБ',f:'KAB.svg',c:'#5d6b48',role:'kab',sp:[600,800],alt:[1500,6000],nose:135},
+  {id:'unknown',cat:'ІНШЕ',n:'Невідома ціль',f:'unknown.svg',c:'#6e6e6e',role:'uav',sp:[150,195],alt:[500,3000],noDemo:true,nose:0}
 ];
 const iconURL=t=>'/' + t.f.split('/').map(encodeURIComponent).join('/');
 const ROLE={uav:['БпЛА','#3a3a3a'],msl:['Ракети','#d13a2a'],kab:['КАБ','#5d6b48']};
@@ -774,9 +775,13 @@ async function loadTargetIcons(){
     img.onload=()=>{
       const c=document.createElement('canvas'),ctx=c.getContext('2d',{alpha:true});
       c.width=TARGET_ICON_PX;c.height=TARGET_ICON_PX;
-      const scale=Math.min((TARGET_ICON_PX-4)/img.naturalWidth,(TARGET_ICON_PX-4)/img.naturalHeight);
+      // діагональний силует (з кута в кут) після повороту на 45° має влізти в квадрат: ÷√2, довжина та сама
+      const turn=-(t.nose||0)*Math.PI/180, fit=Math.abs(Math.cos(turn))+Math.abs(Math.sin(turn));
+      const scale=Math.min((TARGET_ICON_PX-4)/img.naturalWidth,(TARGET_ICON_PX-4)/img.naturalHeight)/fit;
       const w=img.naturalWidth*scale,h=img.naturalHeight*scale;
-      ctx.drawImage(img,(TARGET_ICON_PX-w)/2,(TARGET_ICON_PX-h)/2,w,h);
+      ctx.translate(TARGET_ICON_PX/2,TARGET_ICON_PX/2);ctx.rotate(turn);
+      ctx.drawImage(img,-w/2,-h/2,w,h);
+      ctx.setTransform(1,0,0,1,0,0);
       targetIcons.set(t.id,c);resolve();
     };
     img.onerror=()=>{console.warn('[targets] Не вдалося завантажити',t.f);resolve();};
@@ -844,32 +849,12 @@ function paintTargets(){
   const px=Math.round(30*S.size),margin=px;
   let selectedX=0,selectedY=0,selectedVisible=false;
 
-  /* Шлейф і пунктир до точки призначення — під іконками. */
+  /* Ліній біля цілей не малюємо: лише в вибраної — пунктир до точки призначення. */
   for(const tg of targets){
     if(S.off.has(tg.t.id))continue;
-    if(!tg.real)continue;
+    if(!tg.real||tg!==selectedTarget)continue;
     targetCtx.globalAlpha=tg.lost?.38:.62;
-    const trail=tg.route.slice(-10);
-    if(trail.length){
-      targetCtx.beginPath();
-      let started=false;
-      for(const point of trail){
-        const x=sx(point.lon),y=sy(point.lat);
-        if(!started){targetCtx.moveTo(x*targetDpr,y*targetDpr);started=true;}
-        else targetCtx.lineTo(x*targetDpr,y*targetDpr);
-      }
-      targetCtx.lineTo(sx(tg.lo)*targetDpr,sy(tg.la)*targetDpr);
-      targetCtx.strokeStyle=tg.t.c;
-      targetCtx.lineWidth=Math.max(1,1.15*targetDpr);
-      targetCtx.setLineDash([]);
-      targetCtx.stroke();
-      for(const point of trail){
-        targetCtx.beginPath();
-        targetCtx.arc(sx(point.lon)*targetDpr,sy(point.lat)*targetDpr,1.7*targetDpr,0,Math.PI*2);
-        targetCtx.fillStyle=tg.t.c;targetCtx.fill();
-      }
-    }
-    if(tg.dest){
+    if(tg.dest&&tg.path&&tg.path.length){
       const dx=sx(tg.dest.lon),dy=sy(tg.dest.lat);
       targetCtx.beginPath();
       targetCtx.moveTo(sx(tg.lo)*targetDpr,sy(tg.la)*targetDpr);
@@ -975,7 +960,7 @@ function renderTargets(force=false){
   lastTargetPaint=now;paintTargets();
 }
 
-const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,TURN_DEG_PER_SEC=90;
+const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,TURN_DEG_PER_SEC=35,PURSUIT_LEAD_S=25,PURSUIT_MAX_GAP_KM=8;
 let snapTargetsUntil=0;
 let last=performance.now(),lastStep=0;
 function loop(now){
@@ -997,20 +982,30 @@ function loop(now){
       }else if(travelled>0){
         pt=destPoint(anchor,tg.hd,Math.min(REAL_MAX_OVERSHOOT_KM,travelled));
       }
-      if(snapTargetsUntil>now||tg.vh==null){ tg.lo=pt.lon; tg.la=pt.lat; }
-      else{
-        // нова точка від сервера — підтягуємось плавно (~1 с), без стрибка
+      const cur={lat:tg.la,lon:tg.lo};
+      const gap=tg.vh==null?Infinity:haversineKm(cur,pt);
+      const turnTo=(want)=>{
+        let delta=((want-tg.vh+540)%360)-180;
+        const maxTurn=TURN_DEG_PER_SEC*dt/1000;
+        tg.vh=(tg.vh+Math.max(-maxTurn,Math.min(maxTurn,delta))+360)%360;
+      };
+      if(snapTargetsUntil>now||tg.vh==null){ tg.lo=pt.lon; tg.la=pt.lat; tg.vh=course; }
+      else if(travelled<=0||gap>PURSUIT_MAX_GAP_KM){
+        // стоїть, втрачена або новий фікс далеко — підтягуємось плавно (~1 с), ніс — за курсом
         const k=Math.min(1,dt/900);
         tg.lo+=(pt.lon-tg.lo)*k;
         tg.la+=(pt.lat-tg.la)*k;
-      }
-      // Курс іконки повертається плавно: не більше TURN_DEG_PER_SEC.
-      if(tg.vh==null||snapTargetsUntil>now) tg.vh=course;
-      else{
-        let delta=((course-tg.vh+540)%360)-180;
-        const maxTurn=TURN_DEG_PER_SEC*dt/1000;
-        delta=Math.max(-maxTurn,Math.min(maxTurn,delta));
-        tg.vh=(tg.vh+delta+360)%360;
+        turnTo(course);
+      }else{
+        // «Пілот»: летимо за носом, ніс доводимо на точку трохи попереду розрахункового шляху.
+        // Новий курс із каналу чи поворот на наступне місто — плавна дуга, а не злам.
+        const lead=Math.max(1.2,tg.sp/3600*PURSUIT_LEAD_S);
+        const aim=destPoint(pt,course,lead);
+        turnTo(bearingTo(cur,aim));
+        const along=gap*Math.cos(rad(bearingTo(cur,pt)-tg.vh));
+        const kmPerS=tg.sp/3600*(1+Math.max(-.7,Math.min(1.5,along/lead)));
+        const next=destPoint(cur,tg.vh,kmPerS*dt/1000);
+        tg.lo=next.lon; tg.la=next.lat;
       }
     }else{
       const r=tg.hd*Math.PI/180,cos=Math.cos(r),sin=Math.sin(r);
@@ -1018,7 +1013,9 @@ function loop(now){
       tg.lo+=sin*tg.sp*hrs/(111*Math.cos(tg.la*Math.PI/180));
       tg.hd+=Math.sin(now/2600+i)*0.028*(dt/16.667);
     }
-    const r=(tg.real&&tg.vh!=null?tg.vh:tg.hd)*Math.PI/180;
+    // БпЛА трохи «гуляє» по курсу (±2°) — живіше, ніж ідеально рівна лінія; ракети — рівно.
+    const sway=tg.real&&tg.t.role==='uav'&&!tg.still&&!tg.lost?2*Math.sin(now/2800+(tg.swaySeed??=Math.random()*6.28)):0;
+    const r=((tg.real&&tg.vh!=null?tg.vh:tg.hd)+sway)*Math.PI/180;
     tg.cos=Math.cos(r);tg.sin=Math.sin(r);
     tg.wx=lon2x(tg.lo,Z8);tg.wy=lat2y(tg.la,Z8);
     const expired=!tg.real&&now-tg.born>210000;

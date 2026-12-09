@@ -1,0 +1,109 @@
+/**
+ * Окуповані території (DeepState) і кордон України — для відсіву хибних іконок із загальних карт.
+ * На таких картах у червоній зоні й за кордоном — авіація та місця пуску, які ШІ плутає з дронами.
+ *
+ * «Глибоко в зоні ворога» = (окупована територія або суходіл за кордоном) і далі за bufferKm
+ * від ЛІНІЇ ФРОНТУ. Відступ рахуємо лише від фронту, а не від державного кордону чи узбережжя:
+ * літаки біля кордону з РФ — теж відсіюємо, а ціль на фронті або в морі лишається.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const dataDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'data');
+
+function readRings(file) {
+  const out = [];
+  try {
+    const geo = JSON.parse(fs.readFileSync(path.join(dataDir, file), 'utf8'));
+    for (const feature of geo.features || [geo]) {
+      const g = feature.geometry || feature;
+      if (g?.type === 'Polygon') out.push(g.coordinates[0]);
+      else if (g?.type === 'MultiPolygon') for (const polygon of g.coordinates) out.push(polygon[0]);
+    }
+  } catch (error) {
+    console.warn(`[occupied] не вдалося прочитати ${file}:`, error.message);
+  }
+  return out;
+}
+
+function inRing(lon, lat, ring) {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const [xi, yi] = ring[i], [xj, yj] = ring[j];
+    if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+/** Відстань від точки до відрізка, км (плоска проєкція навколо точки — для буфера досить). */
+function segKm(lon, lat, a, b) {
+  const kx = 111.32 * Math.cos(lat * Math.PI / 180), ky = 110.57;
+  const ax = (a[0] - lon) * kx, ay = (a[1] - lat) * ky, bx = (b[0] - lon) * kx, by = (b[1] - lat) * ky;
+  const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+  const t = len ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len)) : 0;
+  return Math.hypot(ax + t * dx, ay + t * dy);
+}
+
+let cache = null;
+function load() {
+  if (cache) return cache;
+  const occFile = (() => { try { return fs.readdirSync(dataDir).filter((f) => /^deepstatemap.*\.geojson$/i.test(f)).sort().at(-1); } catch { return null; } })();
+  const occupied = occFile ? readRings(occFile) : [];
+  const border = readRings('ukraine-adm0-simplified.geojson');
+  // Сітка вершин кордону (0.1°) — швидко знайти, чи лежить відрізок контуру DeepState на кордоні/узбережжі.
+  const grid = new Map();
+  for (const ring of border) for (const [x, y] of ring) {
+    const key = `${Math.round(x * 10)}:${Math.round(y * 10)}`;
+    if (!grid.has(key)) grid.set(key, []);
+    grid.get(key).push([x, y]);
+  }
+  const nearBorder = (x, y) => {
+    const cx = Math.round(x * 10), cy = Math.round(y * 10);
+    for (let i = -1; i <= 1; i += 1) for (let j = -1; j <= 1; j += 1) {
+      for (const p of grid.get(`${cx + i}:${cy + j}`) || []) {
+        if (Math.hypot((p[0] - x) * 111 * Math.cos(y * Math.PI / 180), (p[1] - y) * 111) < 4) return true;
+      }
+    }
+    return false;
+  };
+  const front = [];
+  for (const ring of occupied) {
+    for (let i = 1; i < ring.length; i += 1) {
+      const a = ring[i - 1], b = ring[i];
+      if (!nearBorder((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)) front.push([a, b]);
+    }
+  }
+  cache = { occupied, border, front };
+  return cache;
+}
+
+function isSea(lat, lon) {
+  return lat < 46.7 || (lon > 34.8 && lon < 39.3 && lat < 47.3);
+}
+
+export function isOccupied(point) {
+  const lat = Number(point?.lat), lon = Number(point?.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  return load().occupied.some((ring) => inRing(lon, lat, ring));
+}
+
+export function isForeignLand(point) {
+  const lat = Number(point?.lat), lon = Number(point?.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return false;
+  const { border } = load();
+  if (!border.length || border.some((ring) => inRing(lon, lat, ring))) return false;
+  return !isSea(lat, lon);
+}
+
+/** Окупована територія або суходіл РФ/Білорусі, глибше за bufferKm від лінії фронту. */
+export function isDeepEnemyArea(point, bufferKm = 12) {
+  const occupied = isOccupied(point);
+  if (!occupied && !isForeignLand(point)) return false;
+  const lat = Number(point.lat), lon = Number(point.lon);
+  const { front, border } = load();
+  // за кордоном біля самого кордону — можливо, ціль уже заходить (з Курщини на Сумщину): лишаємо
+  if (!occupied) for (const ring of border) for (let i = 1; i < ring.length; i += 1) if (segKm(lon, lat, ring[i - 1], ring[i]) <= 8) return false;
+  for (const [a, b] of front) if (segKm(lon, lat, a, b) <= bufferKm) return false;
+  return true;
+}

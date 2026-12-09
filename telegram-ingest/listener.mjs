@@ -120,9 +120,31 @@ if (!entities.length) {
 const tracked = new Map(); // "chatId:msgId" -> { ts, text, categories }
 const key = (chatId, msgId) => `${chatId}:${msgId}`;
 
+// Текст без підписів каналу («Підписатись», «Звʼязок з нами»…), пробілів і емодзі:
+// канали часто правлять пост лише щоб додати футер — це не нові дані.
+const FOOTER_RE = /(підпис|підпиш|звʼязок|зв'язок|звязок|наш додаток|наш чат|предложк|донат|підтрима)/i;
+function coreText(text) {
+  return String(text || "")
+    .split(/\r?\n/)
+    .filter((line) => !FOOTER_RE.test(line))
+    .join(" ")
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function mediaId(message) {
+  const media = message?.media;
+  return String(media?.photo?.id ?? media?.document?.id ?? "");
+}
+
+const delivered = new Map(); // ключ доставки -> ts, щоб не обробляти дублікати
+
 function prune() {
   const cutoff = Date.now() - TRACK_TTL_MS;
   for (const [k, v] of tracked) if (v.ts < cutoff) tracked.delete(k);
+  const deliveredCutoff = Date.now() - 30 * 60_000;
+  for (const [k, ts] of delivered) if (ts < deliveredCutoff) delivered.delete(k);
 }
 setInterval(prune, 10 * 60_000).unref?.();
 
@@ -217,6 +239,11 @@ async function handle(evt, { isEdit }) {
     if (!message) return;
 
     const selfKey = key(meta.entityId, message.id);
+    // Telegram інколи доставляє той самий пост 2–3 рази (кілька update-потоків) —
+    // без цього кожна копія йде в DeepSeek окремо.
+    const deliveryKey = `${isEdit ? "e" : "n"}:${selfKey}:${coreText(message.text)}:${message.media ? 1 : 0}`;
+    if (delivered.has(deliveryKey)) return;
+    delivered.set(deliveryKey, Date.now());
     const rid = replyId(message);
     const parentKey = rid ? key(meta.entityId, rid) : null;
     const parent = parentKey ? tracked.get(parentKey) : null;
@@ -231,7 +258,11 @@ async function handle(evt, { isEdit }) {
       : [];
 
     // Telegram шле «правку» і без зміни тексту (реакції, форматування) — це не нові дані.
-    if (isEdit && !message.media && tracked.get(selfKey)?.text === (message.text || "")) return;
+    // Для карт — так само, якщо картинка та сама (той самий id фото): інакше кожна правка = новий аналіз карти.
+    // Карта з тим самим фото, де в підписі лише поправили час («02:5.» → «02:51»), — не нова.
+    const prev = isEdit ? tracked.get(selfKey) : null;
+    if (prev && mediaId(message) && prev.mediaId === mediaId(message)) return;
+    if (prev && coreText(prev.text) === coreText(message.text) && (prev.mediaId || "") === mediaId(message)) return;
 
     rememberMessage(meta.entityId, message);
     if (!result.matched) return;
@@ -271,6 +302,7 @@ async function handle(evt, { isEdit }) {
     tracked.set(selfKey, {
       ts: Date.now(),
       text: message.text || "",
+      mediaId: mediaId(message),
       categories: result.categories?.length ? result.categories : parent?.categories || [],
     });
     if (parent) parent.ts = Date.now();

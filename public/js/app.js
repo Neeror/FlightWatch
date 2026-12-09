@@ -178,8 +178,10 @@ function markerTarget(marker){
   const pos=markerPosition(marker);
   const at=Number(marker.serverTime||marker.t0)||Date.now();
   const dest=marker.destination||null;
-  const bearing=Number.isFinite(marker.bearing)?marker.bearing:0;
-  return { real:true, markerId:marker.id, marker, markerType:marker.type, t,
+  const bearing=Number.isFinite(marker.bearing)?marker.bearing:Number.isFinite(marker.iconBearing)?marker.iconBearing:0;
+  // Без курсу й без шляху ціль стоїть на останній точці — не женемо її на північ.
+  const still=!Number.isFinite(marker.bearing)&&!(Array.isArray(marker.path)&&marker.path.length)&&!dest;
+  return { real:true, still, markerId:marker.id, marker, markerType:marker.type, t,
     count:Math.max(1,Number(marker.count)||1), lost:marker.status==='lost', estimated:Boolean(marker.estimated), approx:Boolean(marker.approx),
     lo:pos.lon, la:pos.lat, anchorLo:pos.lon, anchorLa:pos.lat, anchorAt:at,
     dest:dest&&Number.isFinite(dest.lat)&&Number.isFinite(dest.lon)?{lat:dest.lat,lon:dest.lon,label:dest.label||null}:null,
@@ -195,7 +197,7 @@ function syncMarkerTarget(marker){
   if(!pos)return null;
   const existing=targets.find(t=>t.real&&t.markerId===marker.id);
   if(existing){
-    const bearing=Number.isFinite(marker.bearing)?marker.bearing:existing.hd;
+    const bearing=Number.isFinite(marker.bearing)?marker.bearing:Number.isFinite(marker.iconBearing)?marker.iconBearing:existing.hd;
     const dest=marker.destination||null;
     existing.marker=marker; existing.markerType=marker.type; existing.t=markerType(marker.type);
     existing.count=Math.max(1,Number(marker.count)||1);
@@ -207,6 +209,7 @@ function syncMarkerTarget(marker){
     existing.dest=dest&&Number.isFinite(dest.lat)&&Number.isFinite(dest.lon)?{lat:dest.lat,lon:dest.lon,label:dest.label||null}:null;
     existing.path=markerPath(marker,existing.dest);
     existing.route=((marker.route||marker.history)||[]).filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon));
+    existing.still=!Number.isFinite(marker.bearing)&&!existing.path.length&&!existing.dest;
     existing.hd=bearing; existing.sp=Number.isFinite(marker.speedKmh)?marker.speedKmh:existing.sp;
     return existing;
   }
@@ -935,9 +938,9 @@ function paintTargets(){
   }else{
     const label=tip.querySelector('b');if(label.textContent!==selectedTarget.t.n)label.textContent=selectedTarget.t.n;
     const meta=tip.querySelector('.tt-meta');
-    const speed=selectedTarget.real&&selectedTarget.sp>=1?Math.round(selectedTarget.sp)+' км/год':'швидкість невідома';
+    const speed=selectedTarget.real&&!selectedTarget.still&&selectedTarget.sp>=1?Math.round(selectedTarget.sp)+' км/год':'швидкість невідома';
     const hd=selectedTarget.real&&selectedTarget.vh!=null?selectedTarget.vh:selectedTarget.hd;
-    const course=selectedTarget.real&&Number.isFinite(hd)?Math.round(hd)+'°':'курс невідомий';
+    const course=selectedTarget.real&&!selectedTarget.still&&Number.isFinite(hd)?Math.round(hd)+'°':'курс невідомий';
     const parts=[speed,course];
     if(selectedTarget.approx)parts.push('позиція орієнтовна');
     if(selectedTarget.count>1)parts.push(selectedTarget.count+' цілей');
@@ -984,7 +987,7 @@ function loop(now){
       // Позицію рахуємо від останньої серверної точки в реальному часі.
       const anchor={lat:tg.anchorLa,lon:tg.anchorLo};
       const ageH=Math.max(0,serverNow()-tg.anchorAt)/3600000;
-      const travelled=tg.lost||tg.estimated?0:ageH*tg.sp;
+      const travelled=tg.lost||tg.estimated||tg.still?0:ageH*tg.sp;
       let pt=anchor,course=tg.hd;
       if(tg.path&&tg.path.length){
         // По шляху від бази: точка призначення, далі наступні міста; після кінця — переліт ≤80 км.

@@ -168,7 +168,19 @@ test('serialized marker carries a position, bearing and server time for the clie
   assert.ok(marker.pos);
   assert.equal(marker.serverTime, T + 1_000);
   assert.equal(marker.t0, T + 1_000);
-  assert.ok(Number.isFinite(marker.bearing));
+  // одна точка без курсу: курс невідомий — клієнт не жене ціль на північ
+  assert.equal(marker.bearing, null);
+  assert.deepEqual(marker.pos, positionAt(result.state.markers[marker.id], T + 600_000));
+  const withCourse = processIngest(createState(), post(1, [uav({ course_deg: 120 })]), T);
+  assert.equal(serializeMarkers(withCourse.state, T + 1_000)[0].bearing, 120);
+});
+
+test('курс лише з повороту іконки карти малює іконку, але не рухає ціль', () => {
+  const result = processIngest(createState(), post(1, [uav({ position_source: 'map', position_error_km: 20, icon_course_deg: 270 })]), T);
+  const marker = Object.values(result.state.markers)[0];
+  assert.equal(marker.iconBearing, 270);
+  assert.ok(!Number.isFinite(marker.bearing));
+  assert.deepEqual(positionAt(marker, T + 30 * 60_000), marker.position);
 });
 
 test('відбій для одного міста не гасить інші цілі області', () => {
@@ -328,4 +340,20 @@ test('шум позиції з карти не дає швидкості й ку
   result = processIngest(result.state, post(2, [icon(47.25, 33.45)]), T + 60_000); // ~7 км за хвилину — шум
   assert.equal(result.state.markers[id].speedKmh, before);
   assert.equal(result.state.markers[id].bearing, null);
+});
+
+test('загальна карта-знімок: та сама ціль зливається попри зсув, зникла з карти — прибирається', () => {
+  const jet = (lat, lon) => ({ type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat, lon }, position_source: 'map', position_error_km: 30, map_snapshot: true });
+  const map1 = post(1, [jet(49.88, 28.75), jet(47.5, 31.7), jet(51.9, 31.3)], { channelId: 'strat' });
+  let result = processIngest(createState(), map1, T);
+  assert.equal(Object.keys(alive(result.state)).length, 3);
+  // текстовий канал підтвердив ціль біля Чернігова
+  result = processIngest(result.state, post(2, [{ type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat: 51.85, lon: 31.35 }, location_name: 'Чернігів' }], { channelId: 'text' }), T + 60_000);
+  // новий знімок через 5 хв: Бердичів зсунувся на ~55 км, Вознесенська й Чернігова немає
+  result = processIngest(result.state, post(3, [jet(49.80, 27.99)], { channelId: 'strat' }), T + 300_000);
+  const left = Object.values(alive(result.state));
+  assert.equal(left.length, 2, 'Бердичів злився, Вознесенськ прибраний, Чернігів підтверджений текстом лишився');
+  assert.ok(left.some((m) => Math.abs(m.position.lon - 27.99) < 0.05));
+  assert.ok(left.some((m) => m.location === 'Чернігів'));
+  assert.ok(result.events.some((e) => e.type === 'marker:delete' && e.reason === 'snapshot'));
 });

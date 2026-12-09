@@ -69,3 +69,26 @@ test('заголовки каналу → офіційна область', asyn
   assert.equal(canonicalRegion('Харківська обл.'), 'Харківська область');
   assert.equal(canonicalRegion('Запорізька область'), 'Запорізька область');
 });
+
+test('області: «Чернівщина», «Слобожанщина», російські назви; напрямок «з моря» не плутає Чорнобиль', async () => {
+  const { canonicalRegion, directionPoint } = await import('../directions.mjs');
+  assert.equal(canonicalRegion('Чернівщина'), 'Чернівецька область');
+  assert.equal(canonicalRegion('Буковина'), 'Чернівецька область');
+  assert.equal(canonicalRegion('Слобожанщина'), 'Харківська область');
+  assert.equal(canonicalRegion('Черниговщина'), 'Чернігівська область');
+  assert.equal(directionPoint('Чорнобиль'), null);
+  assert.equal(directionPoint('Чорноморськ'), null);
+  assert.equal(directionPoint('Кримка'), null);
+  assert.ok(directionPoint('Чорного моря'));
+  assert.ok(directionPoint('Криму'));
+});
+
+test('загальна карта: іконки глибоко в окупованій зоні / в РФ відкидаємо, фронт і море лишаємо', async () => {
+  const { isDeepEnemyArea } = await import('../occupied.mjs');
+  assert.equal(isDeepEnemyArea({ lat: 48.0, lon: 37.8 }), true);     // Донецьк — авіація
+  assert.equal(isDeepEnemyArea({ lat: 52.2, lon: 29.5 }), true);     // Білорусь
+  assert.equal(isDeepEnemyArea({ lat: 49.99, lon: 36.23 }), false);  // Харків
+  assert.equal(isDeepEnemyArea({ lat: 46.3, lon: 31.9 }), false);    // море біля Кінбурна
+  assert.equal(isDeepEnemyArea({ lat: 49.71, lon: 37.62 }), false);  // фронт біля Куп'янська
+  assert.equal(isDeepEnemyArea({ lat: 46.75, lon: 33.5 }), false);   // лівобережжя біля Дніпра
+});

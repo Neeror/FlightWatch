@@ -23,6 +23,8 @@ export const TRACKER_CONFIG = Object.freeze({
   /** Наступний «курс на Y» того ж каналу в межах цього радіуса від попереднього X — та сама ціль. */
   chainRadiusKm: 80,
   chainWindowMs: 20 * 60_000,
+  /** Ціль із загальної карти, яку текстовий канал підтвердив нещодавно, новий знімок не прибирає. */
+  snapshotTextGraceMs: 10 * 60_000,
   stale: Object.freeze({
     uav: Object.freeze({ lostAfterMs: 12 * 60_000, deleteAfterMs: 25 * 60_000 }),
     jet: Object.freeze({ lostAfterMs: 10 * 60_000, deleteAfterMs: 20 * 60_000 }),
@@ -205,6 +207,9 @@ function candidateId(payload, target) {
 function mergeCandidate(state, target, position, at = Date.now(), claimed = new Set()) {
   const kind = kindOf(target);
   if (!position) return null;
+  // Точка з карти всієї України гуляє на 20–60 км між знімками — радіус злиття ширший.
+  const errKm = target?.position_source === 'map' ? Number(target.position_error_km) || 0 : 0;
+  const radius = Math.min(80, Math.max(TRACKER_CONFIG.mergeRadiusKm, 2.5 * errKm));
   // Порівнюємо з розрахунковою позицією на момент повідомлення: шахед за 10 хв пролітає 25+ км.
   let best = null, bestKm = Infinity;
   for (const m of liveMarkers(state)) {
@@ -212,7 +217,7 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
     if (m.kind !== kind || m.estimated || claimed.has(m.id)) continue;
     const here = positionAt(m, at) || m.position;
     const km = Math.min(haversineKm(here, position), haversineKm(m.position, position));
-    if (km <= TRACKER_CONFIG.mergeRadiusKm && km < bestKm) { best = m; bestKm = km; }
+    if (km <= radius && km < bestKm) { best = m; bestKm = km; }
   }
   return best;
 }
@@ -376,7 +381,8 @@ function headingFor(marker, now = null) {
     const dest = normalizePosition(marker.destination);
     if (dest && marker.position && haversineKm(marker.position, dest) > 0.05) return initialBearing(marker.position, dest);
   }
-  return marker.bearing || 0;
+  // Курс невідомий (ціль з карти без стрілки й без міста призначення) — не вигадуємо північ.
+  return Number.isFinite(marker.bearing) ? marker.bearing : null;
 }
 
 export function positionAt(marker, now = Date.now()) {
@@ -600,6 +606,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
       marker.directionText = target.direction || marker.directionText;
       marker.count = Math.max(marker.count || 1, parseCount(target.count));
       if (destination) { marker.waypoints = waypoints; marker.courseAt = at; }
+      if (!target.map_snapshot) marker.textAt = at;
       noteMessage(marker, payload);
       claimed.add(marker.id);
       events.push(event('marker:update', marker));
@@ -627,6 +634,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
       events.push(event('marker:update', marker));
     }
 
+    // поворот іконки з карти — лише для малювання, поки курс не виміряно
+    const iconCourse = Number(target.icon_course_deg);
+    if (target.icon_course_deg != null && Number.isFinite(iconCourse)) marker.iconBearing = (iconCourse + 360) % 360;
+
     const route = normalizeRoute(target.route_coordinates);
     if (route.length > 1) {
       // проміжні точки маршруту з повідомлення — у шлейф, без зміни поточної позиції
@@ -648,7 +659,20 @@ export function processIngest(inputState, payload, now = Date.now()) {
     marker.directionText = target.direction || marker.directionText || null;
     marker.count = Math.max(marker.count || 1, parseCount(target.count));
     marker.channelId = payload.channelId ?? marker.channelId;
+    // ціль, яку востаннє бачили лише на загальній карті каналу, належить його «знімку»
+    if (target.map_snapshot) marker.snapshotOf = String(payload.channelId ?? '');
+    else marker.textAt = at;
     marker.updatedAt = now;
+  }
+
+  // Новий знімок загальної карти: іконки попереднього знімка цього каналу, яких тепер немає
+  // і яких ніхто інший не підтвердив, — зникли з карти, отже прибираємо.
+  if (targets.some((t) => t?.map_snapshot)) {
+    const channel = String(payload.channelId ?? '');
+    for (const m of liveMarkers(state)) {
+      const confirmed = m.textAt && at - m.textAt < TRACKER_CONFIG.snapshotTextGraceMs;
+      if (m.snapshotOf === channel && !claimed.has(m.id) && !confirmed) events.push(softDelete(m, 'snapshot', now));
+    }
   }
 
   return { state, events, logs, nextAlarmAt: nextAlarm(state, now) };

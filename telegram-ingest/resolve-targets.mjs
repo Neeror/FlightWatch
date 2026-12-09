@@ -12,6 +12,8 @@ import fs from 'node:fs';
 import { findLocation } from './gazetteer.mjs';
 import { georeference, imageSize, bearingDeg, validXY } from './map-georef.mjs';
 import { directionPoint, canonicalRegion } from './directions.mjs';
+import { isDeepEnemyArea } from './occupied.mjs';
+import { mapIgnoresOccupied } from './channel-profiles.mjs';
 
 const R = 6371;
 const toRad = (n) => n * Math.PI / 180;
@@ -113,6 +115,16 @@ export function buildGeorefs(analysis, { region = null, readFile = fs.readFileSy
  * analysis — відповідь ШІ; context — активні цілі з Worker; resolveName(name, target, near) — async.
  * Повертає масив цілей для POST /ingest.
  */
+/**
+ * Курс зі стрілки — надійний. Курс лише з повороту іконки ШІ читає нестабільно (між прогонами
+ * та сама іконка дає 100° і 315°), тому він іде тільки на малювання, не в рух: ціль стоїть,
+ * доки наступна точка не дасть виміряний курс.
+ */
+function setMapCourse(target, course, iconOnly) {
+  if (iconOnly) target.icon_course_deg = course;
+  else target.course_deg = course;
+}
+
 export async function resolveTargets(analysis, payload, context, { resolveName, georefs = null, onResolved = null, onUnresolved = null } = {}) {
   const near = context[0]?.position || null;
   const maps = georefs || buildGeorefs(analysis, { region: canonicalRegion(payload.region) });
@@ -133,7 +145,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     if (mode === 'clear') { out.push(cleaned); continue; }
 
     // Карта: якщо ціль узята з картинки, а картинка — не карта цілей, ігноруємо.
-    let mapPos = null, mapHead = null, mapError = null;
+    let mapPos = null, mapHead = null, mapError = null, iconOnly = false;
     if (target.map && validXY(target.map)) {
       const ref = maps.get(Number(target.map.image ?? 0));
       if (ref && !ref.ok && String(ref.reason || '').startsWith('kind:')) continue;
@@ -146,9 +158,12 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
           // переведений у координати з урахуванням повороту карти.
           const h = Number(target.map.heading_img) * Math.PI / 180;
           const q = { x: target.map.x + 0.02 * Math.sin(h) / (ref.aspect || 1), y: target.map.y - 0.02 * Math.cos(h) };
-          if (validXY(q)) mapHead = ref.toLatLon(q);
+          if (validXY(q)) { mapHead = ref.toLatLon(q); iconOnly = true; }
         }
         mapError = ref.errorKm;
+        if (mapIgnoresOccupied(payload?.chatRef) && isDeepEnemyArea(mapPos)) continue;
+        // загальна карта — повний знімок ситуації від каналу: сервер прибере його старі іконки, яких тут немає
+        if (mapIgnoresOccupied(payload?.chatRef)) cleaned.map_snapshot = true;
       }
     }
 
@@ -187,7 +202,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     if (mode === 'course') {
       if (mapPos && !cleaned.coordinates) { cleaned.coordinates = mapPos; cleaned.position_source = 'map'; }
       if (!cleaned.destination_coordinates && !cleaned.coordinates) continue;
-      if (mapPos && mapHead && distanceKm(mapPos, mapHead) > 0.5 && cleaned.course_deg == null) cleaned.course_deg = Math.round(bearingDeg(mapPos, mapHead)) % 360;
+      if (mapPos && mapHead && distanceKm(mapPos, mapHead) > 0.5 && cleaned.course_deg == null) setMapCourse(cleaned, Math.round(bearingDeg(mapPos, mapHead)) % 360, iconOnly);
       out.push(cleaned);
       continue;
     }
@@ -217,7 +232,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     if (!placed) continue;
     cleaned.coordinates = placed;
     if (mapHead && distanceKm(mapPos || placed, mapHead) > 0.5 && cleaned.course_deg == null) {
-      cleaned.course_deg = Math.round(bearingDeg(mapPos || placed, mapHead)) % 360;
+      setMapCourse(cleaned, Math.round(bearingDeg(mapPos || placed, mapHead)) % 360, iconOnly);
     }
     out.push(cleaned);
   }

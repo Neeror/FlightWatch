@@ -157,9 +157,16 @@ const MAJOR_INDEX = MAJOR_CITIES.map((city) => ({
 }));
 function majorCity(query) {
   if (query.district) return null; // явно вказано район — це не обласний центр
-  const stems = stemVariants(query.base);
-  const hit = MAJOR_INDEX.find((item) => stems.some((stem) => item.keys.has(stem)));
-  return hit ? { ...hit.city, ...parseName(hit.city.name) } : null;
+  const exactNames = (item) => [item.city.name, ...item.city.aliases].map((n) => bareBase(n));
+  // «Покровське», «Олександрівське» — окремі села, а не відмінок «Покровська»: основа збігається, назва — ні.
+  const adjectiveForm = /(ськ|цьк|зьк)е$/.test(query.base);
+  const hit = MAJOR_INDEX.find((item) => {
+    if (exactNames(item).includes(query.base)) return true;
+    if (adjectiveForm) return false;
+    return stemVariants(query.base).some((stem) => item.keys.has(stem));
+  });
+  if (!hit) return null;
+  return { ...hit.city, ...parseName(hit.city.name) };
 }
 
 export function findLocation(name, region, entries = GAZETTEER, context = {}) {

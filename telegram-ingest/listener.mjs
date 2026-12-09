@@ -326,6 +326,56 @@ async function handle(evt, { isEdit }) {
 client.addEventHandler((evt) => handle(evt, { isEdit: false }), new NewMessage({}));
 client.addEventHandler((evt) => handle(evt, { isEdit: true }), new EditedMessage({}));
 
+// ── резервне опитування: Telegram інколи на години перестає пушити оновлення великих каналів ──
+// Кожні POLL_MS забираємо останні пости кожного каналу самі. Нові id → як нове повідомлення,
+// змінений editDate → як правка. Дублікати з пушем відсікає deliveryKey у handle().
+const POLL_MS = Math.max(10_000, Number(process.env.POLL_MS) || 30_000);
+const POLL_LIMIT = 10;
+const pollState = new Map(); // entityId -> { lastId, edits: Map(msgId -> editDate) }
+let pollBackoffUntil = 0;
+
+async function pollChannel(entity, init = false) {
+  const id = entity.id.toString();
+  const messages = await client.getMessages(entity, { limit: POLL_LIMIT });
+  const st = pollState.get(id) || { lastId: 0, edits: new Map() };
+  const ordered = [...messages].filter(Boolean).sort((a, b) => a.id - b.id);
+  let fresh = 0;
+  for (const message of ordered) {
+    const editDate = message.editDate || 0;
+    if (!init) {
+      if (message.id > st.lastId) { fresh += 1; await handle({ chatId: entity.id, message }, { isEdit: false }); }
+      else if (editDate && editDate !== st.edits.get(message.id)) await handle({ chatId: entity.id, message }, { isEdit: true });
+    }
+    st.edits.set(message.id, editDate);
+  }
+  st.lastId = Math.max(st.lastId, ...ordered.map((m) => m.id), 0);
+  for (const msgId of st.edits.keys()) if (msgId < st.lastId - 50) st.edits.delete(msgId);
+  pollState.set(id, st);
+  return fresh;
+}
+
+async function pollAll(init = false) {
+  if (Date.now() < pollBackoffUntil) return;
+  for (const entity of entities) {
+    try {
+      await pollChannel(entity, init);
+    } catch (e) {
+      const wait = Number(e.seconds) || 0;   // FloodWaitError
+      if (wait) { pollBackoffUntil = Date.now() + (wait + 5) * 1000; console.error(`poll: flood wait ${wait}s`); return; }
+      console.error(`poll ${entity.username || entity.id}:`, e.message);
+    }
+    await new Promise((r) => setTimeout(r, 250));
+  }
+}
+
+let polling = false;
+await pollAll(true);
+setInterval(async () => {
+  if (polling) return;
+  polling = true;
+  try { await pollAll(false); } finally { polling = false; }
+}, POLL_MS);
+
 // ── keepalive: не даємо процесу тихо здохнути після обриву ─────────
 setInterval(async () => {
   try {
@@ -340,7 +390,7 @@ setInterval(async () => {
   }
 }, 30_000);
 
-console.log(`Слухаю ${entities.length} каналів (new + edited). Лог: ${logFile}`);
+console.log(`Слухаю ${entities.length} каналів (new + edited, опитування кожні ${POLL_MS / 1000} с). Лог: ${logFile}`);
 
 process.once("SIGINT", async () => {
   try { await client.disconnect(); } finally { process.exit(0); }

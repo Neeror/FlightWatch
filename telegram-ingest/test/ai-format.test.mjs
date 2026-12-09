@@ -116,3 +116,12 @@ test('межі окупації оновлюються свіжим файлом
   assert.equal(broken.updated, false);
   assert.equal(isOccupied({ lat: 50.25, lon: 30.25 }), true);
 });
+
+test('«Покровське» (село на Дніпропетровщині) — не відмінок «Покровська» (Донеччина)', async () => {
+  const { findLocation } = await import('../gazetteer.mjs');
+  const village = findLocation('Покровське', 'Дніпропетровська область');
+  assert.ok(village.ok);
+  assert.ok(village.coordinates.lon < 36.6, 'не Покровськ на Донеччині');
+  assert.equal(findLocation('Покровська', null).matchedName, 'Покровськ');
+  assert.equal(findLocation('Запоріжжю', null).matchedName, 'Запоріжжя');
+});

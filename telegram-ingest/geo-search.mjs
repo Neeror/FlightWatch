@@ -11,7 +11,7 @@ import { fileURLToPath } from 'node:url';
 import { findLocation, normalizeName, nearbyNames, regionCentroid } from './gazetteer.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const CACHE_FILE = path.join(__dirname, 'logs', 'geo-cache.json');
+const CACHE_FILE = process.env.GEO_CACHE_FILE || path.join(__dirname, 'logs', 'geo-cache.json');
 const CACHE_TTL_MS = 30 * 24 * 60 * 60_000;      // знайдено
 const MISS_TTL_MS = 6 * 60 * 60_000;              // точно не знайдено — перепитаємо згодом
 const UA_BOUNDS = { minLat: 43, maxLat: 53.5, minLon: 21, maxLon: 41.5 };

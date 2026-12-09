@@ -1,0 +1,149 @@
+/**
+ * Офлайн-симулятор мапи: збережені відповіді DeepSeek (deepseek-results.log) →
+ * геокодер → трекер, у реальному часі повідомлень. Без Telegram, без DeepSeek, без мережі.
+ *
+ *   node tools/sim.mjs [--from 2026-12-09T09:00] [--to 2026-12-09T12:00] [--log файл] [--json out.json]
+ *
+ * Друкує кожну ціль, що з'явилась на мапі: тип, кількість, хто її створив, скільки
+ * повідомлень її оновили, скільки вона прожила — і графік «цілей на мапі» по 10 хв.
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+process.env.NOMINATIM_URL = 'http://127.0.0.1:9';     // офлайн: зовнішній геопошук відразу падає
+process.env.WIKIPEDIA_API_URL = 'http://127.0.0.1:9/w/api.php';
+process.env.GEO_MIN_INTERVAL_MS = '300';
+process.env.GEO_TIMEOUT_MS = '2000';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const liveCache = path.join(root, 'telegram-ingest', 'logs', 'geo-cache.json');
+const simCache = path.join(process.env.TEMP || process.env.TMP || root, 'flightwatch-sim-geo-cache.json');
+if (fs.existsSync(liveCache)) fs.copyFileSync(liveCache, simCache);
+process.env.GEO_CACHE_FILE = simCache;
+const args = process.argv.slice(2);
+const flag = (name, fallback = null) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : fallback; };
+const logFile = flag('--log', path.join(root, 'telegram-ingest', 'deepseek-results.log'));
+const from = flag('--from') ? Date.parse(flag('--from') + (flag('--from').endsWith('Z') ? '' : 'Z')) : 0;
+const to = flag('--to') ? Date.parse(flag('--to') + (flag('--to').endsWith('Z') ? '' : 'Z')) : Infinity;
+const jsonOut = flag('--json');
+const quiet = args.includes('--quiet');
+const keepIds = args.includes('--keep-ids');
+
+const { resolveTargets } = await import('../telegram-ingest/resolve-targets.mjs');
+const { resolveTargetSmart } = await import('../telegram-ingest/geo-search.mjs');
+const { regionCentroid } = await import('../telegram-ingest/gazetteer.mjs');
+const { createState, processIngest, processAlarm, serializeContext, serializeMarkers } = await import('../telegram-ingest/marker-tracker.mjs');
+
+async function resolveName(name, target, near) {
+  if (!name) return { ok: false, reason: 'empty-name', name };
+  const variants = String(name).split(/\s*\/\s*|\s+або\s+|\s*\|\s*/u).map((v) => v.trim()).filter(Boolean);
+  let last = null;
+  for (const variant of variants.length ? variants : [name]) {
+    last = await resolveTargetSmart({ ...target, location_name: variant, near }, { near });
+    if (last.ok) return last;
+  }
+  return last;
+}
+
+// Повідомлення: перша обробка кожної (канал, id, текст) — повтори після перезапусків відкидаємо.
+const seen = new Set();
+const items = [];
+for (const line of fs.readFileSync(logFile, 'utf8').split(/\r?\n/)) {
+  if (!line.trim()) continue;
+  let p; try { p = JSON.parse(line); } catch { continue; }
+  if (!p.ai) continue;
+  const key = `${p.channelId}:${p.id}:${p.text}`;
+  if (seen.has(key)) continue;
+  seen.add(key);
+  const at = (Number(p.date) || 0) * 1000;
+  if (at < from || at > to) continue;
+  items.push({ p, at });
+}
+items.sort((a, b) => a.at - b.at);
+// Регіон каналу — як у слухача (config.json chats[].region); інші поля конфіга не читаємо.
+try {
+  const chats = JSON.parse(fs.readFileSync(path.join(root, 'telegram-ingest', 'config.json'), 'utf8')).chats || [];
+  const regionOf = new Map(chats.map((c) => [String(c.name).replace(/\s+/g, '_').toLowerCase(), c.region || null]));
+  for (const it of items) {
+    const r = regionOf.get(String(it.p.chatRef).toLowerCase());
+    if (r !== undefined) it.p = { ...it.p, region: r };
+  }
+} catch {}
+
+let state = createState();
+const born = new Map();       // id → інформація про ціль
+const timeline = [];
+const far = [];
+const fmt = (ms) => new Date(ms).toISOString().slice(11, 16);
+const short = (s, n = 70) => String(s || '').replace(/\s+/g, ' ').slice(0, n);
+
+for (const { p, at } of items) {
+  const alarm = processAlarm(state, at);
+  state = alarm.state;
+  for (const ev of alarm.events) if (ev.type === 'marker:delete' && born.has(ev.id) && !born.get(ev.id).end) { born.get(ev.id).end = at; born.get(ev.id).endReason = ev.reason; }
+  const hasImages = (p.media || []).some((m) => m.path);
+  const context = serializeContext(state, { channelId: hasImages ? '' : String(p.channelId), now: at, limit: hasImages ? 20 : 12 });
+  const ai = keepIds ? p.ai : { ...p.ai, targets: (p.ai.targets || []).map((t) => ({ ...t, target_id: null })) };
+  const resolved = await resolveTargets(ai, p, context, { resolveName });
+  const center = p.region ? regionCentroid(p.region) : null;
+  for (const t of resolved) for (const [what, c, label] of [['pos', t.coordinates, t.location_name], ['dest', t.destination_coordinates, t.target_point]]) {
+    if (!c || !center) continue;
+    const km = Math.round(111 * Math.hypot(c.lat - center.lat, (c.lon - center.lon) * Math.cos(c.lat * Math.PI / 180)));
+    if (km > 170) far.push(`${fmt(at)} [${p.chatRef}/${p.id}] ${what} «${label}» ${c.lat.toFixed(2)},${c.lon.toFixed(2)} — ${km} км від центру «${p.region}» | «${short(p.text, 60)}»`);
+  }
+  if (!resolved.length) continue;
+  const result = processIngest(state, { ...p, ai: { ...p.ai, targets: resolved } }, at);
+  state = result.state;
+  for (const ev of result.events) {
+    const id = ev.marker?.id || ev.id;
+    if (ev.type === 'marker:create') {
+      born.set(id, { id, type: ev.marker.type, count: ev.marker.count || 1, at, chat: p.chatRef, msg: p.id, text: short(p.text), updates: 0, sources: new Set([p.chatRef]), place: ev.marker.location || ev.marker.targetPoint || ev.marker.destination?.label || '', pos: ev.marker.position, end: null, endReason: null, approx: !!ev.marker.approx, maxCount: ev.marker.count || 1 });
+    } else if (ev.type === 'marker:update' && born.has(id)) {
+      const b = born.get(id); b.updates += 1; b.sources.add(p.chatRef); b.maxCount = Math.max(b.maxCount, ev.marker.count || 1);
+    } else if (ev.type === 'marker:delete' && born.has(id)) {
+      const b = born.get(id); if (!b.end) { b.end = at; b.endReason = ev.reason; }
+    }
+  }
+  const live = serializeMarkers(state, at);
+  timeline.push({ at, live: live.length });
+  // для щойно створених: найближча інша жива ціль того ж виду (можливий дубль)
+  const km = (p1, p2) => 111 * Math.hypot(p1.lat - p2.lat, (p1.lon - p2.lon) * Math.cos(p1.lat * Math.PI / 180));
+  for (const ev of result.events) {
+    if (ev.type !== 'marker:create') continue;
+    const me = live.find((m) => m.id === ev.marker.id);
+    const b = born.get(ev.marker.id);
+    if (!me || !b) continue;
+    const pt = me.position || me.destination;
+    if (!pt) continue;
+    let best = null;
+    for (const o of live) {
+      if (o.id === me.id || o.kind !== me.kind) continue;
+      const q = o.position || o.destination;
+      if (!q) continue;
+      const d = km(pt, q);
+      if (!best || d < best.d) best = { id: o.id, d: Math.round(d), chat: born.get(o.id)?.chat };
+    }
+    b.nearest = best;
+  }
+}
+
+const markers = [...born.values()];
+if (!quiet) {
+  console.log(`Повідомлень із ціллю/без: ${items.length}; створено цілей: ${markers.length}`);
+  for (const m of markers) {
+    const life = m.end ? Math.round((m.end - m.at) / 60000) + 'хв' : 'жива';
+    console.log(`${m.id.padEnd(6)} ${fmt(m.at)} ${short(m.type, 26).padEnd(26)} ×${m.maxCount} upd=${String(m.updates).padEnd(2)} ${life.padEnd(5)} ${m.approx ? 'APPROX ' : ''}[${m.chat}/${m.msg}] «${m.text}» → ${m.place}${m.sources.size > 1 ? '  джерела: ' + [...m.sources].join(',') : ''}${m.nearest && m.nearest.d < 40 ? `  ⚠ поруч ${m.nearest.id} ${m.nearest.d}км (${m.nearest.chat})` : ''}`);
+  }
+  // по 10 хв: скільки цілей на мапі (максимум)
+  const buckets = new Map();
+  for (const t of timeline) { const k = Math.floor(t.at / 600000) * 600000; buckets.set(k, Math.max(buckets.get(k) || 0, t.live)); }
+  console.log('\nЦілей на мапі (макс за 10 хв):');
+  console.log([...buckets].map(([k, v]) => `${fmt(k)}:${v}`).join('  '));
+  console.log(`
+Точки далеко від області каналу (${far.length}):`);
+  for (const x of far) console.log('  ' + x);
+  const single = markers.filter((m) => m.updates === 0).length;
+  console.log(`\nЦілей без жодного оновлення: ${single} з ${markers.length}`);
+}
+if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(markers.map((m) => ({ ...m, sources: [...m.sources] })), null, 1));

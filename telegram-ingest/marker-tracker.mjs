@@ -101,7 +101,7 @@ export function typeKey(target) {
   const s = String(target?.type ?? target?.category ?? '').toLowerCase();
   if (/fpv/.test(s)) return 'fpv';
   if (/молнія|молния|molni/.test(s)) return 'molnia';
-  if (/реактив|jet/.test(s)) return 'jetuav';
+  if (/реактив|jet|(герань|geran)[-\s]?[345]|5\s?[кk]\s?5/.test(s)) return 'jetuav';
   if (/розвід|recon|орлан|zala|supercam|мерлін|merlin|лел[еє]к/.test(s)) return 'recon';
   if (/бандерол|banderol|с[- ]?8000/.test(s)) return 'band';
   if (/баліст|баллист|іскандер|искандер|кинжал|кінжал|циркон|кн-?2[34]/.test(s)) return 'ball';
@@ -175,6 +175,32 @@ function markersForReply(state, payload) {
   return liveMarkers(state).filter((m) => (m.messages || []).includes(ref));
 }
 const isDeleted = (m) => m?.status === 'deleted';
+
+// «+1», «новий», «ще два», «другий», «інший» — у відповіді з'явилась ІНША ціль, не продовження.
+const NEW_TARGET_RE = /(^|[\s(])\+\s?\d|(^|\s)нов(ий|а|і|их)(?=\s|$|[.,!])|(^|\s)ще\s+(\d|од|дв|тр|пар)|(^|\s)друг(ий|а|і)(?=\s|$|[.,!])|(^|\s)інш(ий|а|і)(?=\s|$|[.,!])|(^|\s)трет(ій|я)(?=\s|$|[.,!])/iu;
+// Слово-тип у тексті: відповідь «КАБ на Х» під постом про шахед — окрема ціль.
+const TYPE_WORD_RE = /шахед|мопед|бпла|дрон|реактив|ракет|бандерол|каб|умпк|молні|fpv|фпв|балісти|калібр|герань|крилат|швидкісн|орлан|розвід|ланцет|іскандер|кинджал/iu;
+
+/**
+ * Регіональні канали ведуть ціль гілкою відповідей: «Бандероль на Дніпро» → «Тополя» → «Квартал».
+ * Відповідь без явної нової цілі — та сама ціль, що й у батьківського поста (ШІ часто не дає id).
+ */
+function replyMarker(state, payload, target, rows, claimed) {
+  const parent = payload?.replyTo ?? payload?.parentId;
+  if (parent == null) return null;
+  const text = String(payload?.text || '');
+  if (NEW_TARGET_RE.test(text)) return null;
+  const ref = `${payload.channelId ?? ''}:${parent}`;
+  const kind = kindOf(target);
+  const found = recallableMarkers(state).filter((m) => !claimed.has(m.id) && (m.messages || []).includes(ref));
+  const fits = found.filter((m) => kindFits(m.kind, kind) || !TYPE_WORD_RE.test(text));
+  if (fits.length === 1) return fits[0];
+  if (fits.length > 1 && rows === 1) {
+    const exact = fits.filter((m) => m.kind === kind);
+    return (exact.length ? exact : fits).sort((a, b) => b.lastSeenAt - a.lastSeenAt)[0];
+  }
+  return null;
+}
 function liveMarkers(state) { return Object.values(state.markers).filter((m) => !isDeleted(m)); }
 /** Живі цілі плюс ті, що зникли за часом і ще 10 хв лежать у пам'яті — нове повідомлення їх повертає. */
 function recallableMarkers(state) {
@@ -277,11 +303,33 @@ function sameCourseMarker(state, target, destination, at, claimed = new Set()) {
 }
 
 /**
+ * Інший канал про ту саму ціль пише своє місто: «Бандероль на Чугуїв» після «на Печеніги».
+ * Курс без позиції, того ж виду, на місто поруч із поточним місцем чи курсом свіжої цілі
+ * іншого каналу — та сама ціль (якщо текст не каже «+1», «ще одна», «новий»).
+ */
+function crossChannelCourse(state, payload, target, destination, at, claimed) {
+  if (NEW_TARGET_RE.test(String(payload?.text || ''))) return null;
+  const kind = kindOf(target);
+  const channel = String(payload.channelId ?? '');
+  let best = null, bestKm = Infinity;
+  for (const m of recallableMarkers(state)) {
+    if (claimed.has(m.id) || m.kind !== kind || String(m.channelId ?? '') === channel) continue;
+    if (at - m.lastSeenAt > 12 * 60_000 || at < m.lastSeenAt - 60_000) continue;
+    const here = positionAt(m, at) || m.position;
+    const km = Math.min(m.destination ? haversineKm(m.destination, destination) : Infinity, here ? haversineKm(here, destination) : Infinity);
+    if (km <= 30 && km < bestKm) { best = m; bestKm = km; }
+  }
+  return best;
+}
+
+/**
  * Канал веде одну ціль серією: «Рівне: курсом на Забороль» → «курсом на Великий Житин».
  * Новий «курс на Y» того ж каналу, того ж виду й області, з Y неподалік попереднього X —
  * продовження тієї ж цілі, а не нова.
  */
 function courseSuccessor(state, payload, target, destination, at, claimed) {
+  // «+1 на Y», «ще один», «новий» — канал прямо каже, що це інша ціль
+  if (NEW_TARGET_RE.test(String(payload?.text || ''))) return null;
   const kind = kindOf(target);
   const channel = String(payload.channelId ?? '');
   const region = String(target.region || payload.region || '').toLowerCase().trim();
@@ -504,6 +552,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
     let byId = targetId ? state.markers[targetId] || null : null;
     // Збиту/скасовану ціль не воскрешаємо; зникла за часом — та сама ціль, відроджуємо.
     if (byId && isDeleted(byId) && byId.deletedReason !== 'timeout') byId = null;
+    if (!byId && !isClearStatus(target)) {
+      byId = replyMarker(state, payload, target, targets.length, claimed);
+      if (byId) logs.push(`reply chain → ${byId.id}`);
+    }
     const rawMode = String(target.mode || '').toLowerCase();
     const explicitPosition = normalizePosition(target.coordinates || target.position);
     const destination = normalizePosition(target.destination_coordinates || target.destination || target.target_point_coordinates);
@@ -556,6 +608,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
       if (!marker && destination) {
         marker = courseSuccessor(state, payload, target, destination, at, claimed);
         chained = Boolean(marker);
+      }
+      if (!marker && destination) {
+        marker = crossChannelCourse(state, payload, target, destination, at, claimed);
+        if (marker) { chained = true; logs.push(`cross-channel → ${marker.id}`); }
       }
       if (!marker) {
         if (!destination) { logs.push(`course without destination: ${source}`); continue; }

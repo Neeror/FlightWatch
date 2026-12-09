@@ -65,10 +65,13 @@ const TYPES=[
   /* nose — куди дивиться ніс у самому SVG (° за годинниковою від верху); при завантаженні вирівнюємо носом угору */
   {id:'shahed',cat:'БПЛА',n:'Ударний БпЛА',f:'shahed.svg',c:'#2f2f2f',role:'uav',sp:[150,195],alt:[600,2600],nose:45},
   {id:'jetuav',cat:'БПЛА',n:'Реактивний БпЛА',f:'Geran-4 Seekersayt.svg',c:'#4a4a4a',role:'uav',sp:[430,560],alt:[1500,4200],nose:45},
+  {id:'geran5',cat:'БПЛА',n:'Герань-5',f:'Geran-5.svg',c:'#a020c0',role:'uav',sp:[500,650],alt:[1500,5000],nose:45},
+  {id:'geran5k5',cat:'БПЛА',n:'Герань-5К5',f:'Geran 5K5.svg',c:'#9b1fc4',role:'uav',sp:[500,650],alt:[1500,5000],nose:45},
   {id:'recon',cat:'БПЛА',n:'Розвідувальний БпЛА',f:'orion.svg',c:'#8d8f84',role:'uav',sp:[110,155],alt:[1200,3200],nose:45},
   {id:'molnia',cat:'БПЛА',n:'БпЛА «Молнія»',f:'Molnia.svg',c:'#b98d4c',role:'uav',sp:[120,165],alt:[200,800],nose:45},
   {id:'fpv',cat:'БПЛА',n:'FPV дрон',f:'FPV.svg',c:'#2c3134',role:'uav',sp:[80,130],alt:[80,400],nose:45},
   {id:'x101',cat:'РАКЕТИ',n:'Крилата ракета',f:'x-101.svg',c:'#00c9cc',role:'msl',sp:[720,890],alt:[50,300],nose:0},
+  {id:'kalibr',cat:'РАКЕТИ',n:'Калібр',f:'Kalibr.svg',c:'#ff3d7f',role:'msl',sp:[750,900],alt:[50,200],nose:45},
   {id:'band',cat:'РАКЕТИ',n:'Ракета «Бандероль»',f:'Banderolsayt.svg',c:'#e02020',role:'msl',sp:[520,620],alt:[100,500],nose:45},
   {id:'ball',cat:'РАКЕТИ',n:'Балістика',f:'Iskander.svg',c:'#6b6b3a',role:'msl',sp:[2400,3800],alt:[9000,45000],nose:45},
   {id:'kab',cat:'ІНШЕ',n:'КАБ',f:'KAB.svg',c:'#5d6b48',role:'kab',sp:[600,800],alt:[1500,6000],nose:135},
@@ -148,8 +151,11 @@ function markerType(type){
   const s=String(type||'').toLowerCase();
   if(/баліст|баллист|іскандер|кинжал|кінжал|циркон|кн-?2[34]/.test(s)) return TYPES.find(t=>t.id==='ball')||TYPES[0];
   if(/бандерол|banderol/.test(s)) return TYPES.find(t=>t.id==='band')||TYPES[0];
-  if(/рак|missile|крилат|х-?101|калібр/.test(s)) return TYPES.find(t=>t.id==='x101')||TYPES[0];
+  if(/калібр|калибр|kalibr/.test(s)) return TYPES.find(t=>t.id==='kalibr')||TYPES[0];
+  if(/рак|missile|крилат|х-?101/.test(s)) return TYPES.find(t=>t.id==='x101')||TYPES[0];
   if(/каб|бомб|фаб|умпк/.test(s)) return TYPES.find(t=>t.id==='kab')||TYPES[0];
+  if(/5\s?[кk]\s?5/.test(s)) return TYPES.find(t=>t.id==='geran5k5')||TYPES[0];
+  if(/(герань|geran)[-\s]?5/.test(s)) return TYPES.find(t=>t.id==='geran5')||TYPES[0];
   if(/реактив/.test(s)) return TYPES.find(t=>t.id==='jetuav')||TYPES[0];
   if(/розвід|орлан|zala|supercam|мерлін/.test(s)) return TYPES.find(t=>t.id==='recon')||TYPES[0];
   if(/молнія|молния/.test(s)) return TYPES.find(t=>t.id==='molnia')||TYPES[0];
@@ -851,36 +857,7 @@ function paintTargets(){
   const px=Math.round(30*S.size),margin=px;
   let selectedX=0,selectedY=0,selectedVisible=false;
 
-  /* Ліній біля цілей не малюємо: лише в вибраної — пунктир до точки призначення. */
-  for(const tg of targets){
-    if(S.off.has(tg.t.id))continue;
-    if(!tg.real||tg!==selectedTarget)continue;
-    targetCtx.globalAlpha=tg.lost?.38:.62;
-    if(tg.dest&&tg.path&&tg.path.length){
-      const dx=sx(tg.dest.lon),dy=sy(tg.dest.lat);
-      targetCtx.beginPath();
-      targetCtx.moveTo(sx(tg.lo)*targetDpr,sy(tg.la)*targetDpr);
-      targetCtx.lineTo(dx*targetDpr,dy*targetDpr);
-      targetCtx.strokeStyle=tg.t.c;
-      targetCtx.lineWidth=Math.max(1,1.05*targetDpr);
-      targetCtx.setLineDash([5*targetDpr,5*targetDpr]);
-      targetCtx.stroke();
-      targetCtx.setLineDash([]);
-      targetCtx.beginPath();
-      targetCtx.arc(dx*targetDpr,dy*targetDpr,2.6*targetDpr,0,Math.PI*2);
-      targetCtx.strokeStyle=tg.t.c;
-      targetCtx.lineWidth=1.4*targetDpr;
-      targetCtx.stroke();
-      if(S.labels&&view.zoom>=7&&tg.dest.label){
-        targetCtx.globalAlpha=.85;
-        targetCtx.font='600 '+(11*targetDpr).toFixed(0)+'px Onest,system-ui,sans-serif';
-        targetCtx.fillStyle='#1d1d1b';
-        targetCtx.textAlign='center';
-        targetCtx.fillText(tg.dest.label,dx*targetDpr,dy*targetDpr-6*targetDpr);
-      }
-    }
-    targetCtx.globalAlpha=1;
-  }
+  /* Ліній і точки призначення не малюємо — лише самі цілі. */
 
   for(const tg of targets){
     if(S.off.has(tg.t.id))continue;
@@ -891,14 +868,16 @@ function paintTargets(){
     const cos=tg.cos*targetDpr,sin=tg.sin*targetDpr;
     const baseAlpha=tg.lost?.45:tg.approx?.82:1;
     if(tg.real&&tg.count>1){
-      // Група: ланцюжок за ведучою ціллю з легким вилянням, щоб не зливалась в одну точку.
-      const tail=Math.min(tg.count,6)-1,gap=px*.78,small=px*.82,t=performance.now()/1600;
-      for(let j=tail;j>=1;j--){
-        const side=Math.sin(t+j*1.9)*px*.18*(j%2?1:-1);
+      // Група з N цілей — N повних іконок одна за одною по курсу (як летять насправді),
+      // інтервал ~7 км, але не тісніше за саму іконку; трохи врозкид, щоб не стояли під лінійку.
+      const n=Math.min(tg.count,GROUP_MAX_ICONS),kmPx=256*2**Z8/(40075*Math.cos(tg.la*Math.PI/180))*scale;
+      const gap=Math.max(px*1.05,7*kmPx),seed=tg.seed??=idSeed(tg.markerId);
+      for(let j=n-1;j>=1;j--){
+        const side=Math.sin(seed*3+j*2.4)*gap*.35;
         const cx=x-tg.sin*gap*j+tg.cos*side, cy=y+tg.cos*gap*j+tg.sin*side;
-        targetCtx.globalAlpha=baseAlpha*(.8-.06*j);
+        targetCtx.globalAlpha=baseAlpha;
         targetCtx.setTransform(cos,sin,-sin,cos,cx*targetDpr,cy*targetDpr);
-        targetCtx.drawImage(icon,-small/2,-small/2,small,small);
+        targetCtx.drawImage(icon,-px/2,-px/2,px,px);
       }
       targetCtx.setTransform(1,0,0,1,0,0);
     }
@@ -907,7 +886,7 @@ function paintTargets(){
     targetCtx.drawImage(icon,-px/2,-px/2,px,px);
     targetCtx.setTransform(1,0,0,1,0,0);
     targetCtx.globalAlpha=1;
-    if(tg.count>1){
+    if(tg.count>GROUP_MAX_ICONS){
       const bx=(x+px*.36)*targetDpr,by=(y-px*.36)*targetDpr,r=Math.max(7,8*S.size)*targetDpr;
       targetCtx.beginPath();targetCtx.arc(bx,by,r,0,Math.PI*2);
       targetCtx.fillStyle=tg.t.c;targetCtx.fill();
@@ -962,6 +941,7 @@ function renderTargets(force=false){
   lastTargetPaint=now;paintTargets();
 }
 
+const GROUP_MAX_ICONS=8;
 const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,PURSUIT_LEAD_S=25,PURSUIT_MAX_GAP_KM=8;
 /* «Нишпорення» по курсу: реальна ціль не летить по лінійці — траєкторія плавно гуляє вбік
    (дві хвилі з різним періодом, фаза своя для кожної цілі), ніс іде за фактичним рухом.

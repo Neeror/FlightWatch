@@ -9,7 +9,8 @@
  * route з ШІ — майбутні точки ПІСЛЯ target_point → waypoints_coordinates.
  */
 import fs from 'node:fs';
-import { findLocation } from './gazetteer.mjs';
+import { findLocation, regionCentroid } from './gazetteer.mjs';
+import { findLandmark } from './city-landmarks.mjs';
 import { georeference, imageSize, bearingDeg, validXY } from './map-georef.mjs';
 import { directionPoint, canonicalRegion, cardinalCourse } from './directions.mjs';
 import { isDeepEnemyArea } from './occupied.mjs';
@@ -125,7 +126,59 @@ function setMapCourse(target, course, iconOnly) {
   else target.course_deg = course;
 }
 
-export async function resolveTargets(analysis, payload, context, { resolveName, georefs = null, onResolved = null, onUnresolved = null } = {}) {
+const OBLAST_WORD = /(щин|област|обл\.?$)/iu;
+const FAR_KM = 200;
+
+/**
+ * Геокодер з урахуванням каналу:
+ *  - «Тополя», «Шевчик», «Вантовий» — орієнтир міста області (раніше за села-тезки поруч із містом);
+ *  - «на Полтавщину» — центр області (лише як курс, не як позиція);
+ *  - регіональний канал: село-тезка з іншої області далі ніж за 200 км — хибний збіг, відкидаємо.
+ */
+export function channelAwareResolver(resolveName, channelRegion) {
+  const centre = channelRegion ? regionCentroid(channelRegion) : null;
+  return async function resolve(name, target, near, { asDestination = false } = {}) {
+    const region = target?.region || null;
+    const regions = [...new Set([region, channelRegion].filter(Boolean))];
+    const nearCity = (r) => {
+      const c = findLandmark('Центр', r)?.coordinates;
+      return !near || !c || distanceKm(near, c) <= 80;
+    };
+    for (const r of regions) {
+      if (!nearCity(r)) continue;
+      const hit = findLandmark(name, r);
+      if (hit) return hit;
+    }
+    if (OBLAST_WORD.test(String(name))) {
+      const oblast = canonicalRegion(name);
+      const c = oblast && oblast !== name ? regionCentroid(oblast) : null;
+      if (c && asDestination) return { ok: true, coordinates: { lat: c.lat, lon: c.lon }, matchedName: oblast, method: 'oblast' };
+      if (c) return { ok: false, reason: 'oblast-not-a-point', name };
+    }
+    // «над брянською», «з Курщини», «Білорусь» — ще за кордоном: не точка на мапі
+    if (directionPoint(name) && !OBLAST_WORD.test(String(name)) || /брянщ|брянськ|курщ|курськ|бєлгород|білгород|білорус|(^|\s)росі[яїю]/iu.test(String(name))) {
+      return { ok: false, reason: 'abroad', name };
+    }
+    const found = await resolveName(name, target, near);
+    if (found?.ok && centre && found.method !== 'major-city' && found.method !== 'landmark') {
+      const entryRegion = found.entry?.region || null;
+      const inScope = entryRegion && regions.includes(canonicalRegion(entryRegion));
+      if (!inScope && distanceKm(found.coordinates, centre) > FAR_KM) {
+        return { ok: false, reason: 'far-from-channel', name, variants: [found.entry].filter(Boolean) };
+      }
+    }
+    if (!found?.ok) {
+      for (const r of regions) {
+        const hit = findLandmark(name, r);
+        if (hit) return hit;
+      }
+    }
+    return found;
+  };
+}
+
+export async function resolveTargets(analysis, payload, context, { resolveName: rawResolve, georefs = null, onResolved = null, onUnresolved = null } = {}) {
+  const resolveName = channelAwareResolver(rawResolve, canonicalRegion(payload?.region) || null);
   const near = context[0]?.position || null;
   const maps = georefs || buildGeorefs(analysis, { region: canonicalRegion(payload.region) });
   const out = [];
@@ -173,7 +226,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     const destName = target.target_point || target.targetPoint || (mode === 'course' ? target.location_name : null);
     let dest = null;
     if (destName) {
-      dest = await resolveName(destName, { ...target, region }, anchor);
+      dest = await resolveName(destName, { ...target, region }, anchor, { asDestination: true });
       if (dest?.ok) {
         cleaned.destination_coordinates = dest.coordinates;
         cleaned.target_point = dest.matchedName || destName;
@@ -240,5 +293,66 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     }
     out.push(cleaned);
   }
-  return out;
+  return mergeSiblingCourses(mergeCourseIntoMap(out), payload?.text);
+}
+
+const typeOf = (t) => String(t?.type || '').toLowerCase();
+
+/**
+ * Один пост, кілька рядків-курсів того ж типу без позиції на сусідні міста:
+ * «→Городня/Ріпки/Чернігів», «КАБи курс Гирине, Свеса» — це одна ціль (група) з варіантами
+ * маршруту, а не три. Той самий пункт двічі («у всіх на Славгород») — одна ціль, кількість сумуємо.
+ */
+const stem5 = (v) => String(v || '').toLowerCase().replace(/[^а-яіїєґa-z]/gu, '').slice(0, 5);
+/** «→Городня/Ріпки/Чернігів» — назви з одного переліку через «/» чи кому. */
+function listedTogether(text, a, b) {
+  const x = stem5(a), y = stem5(b);
+  if (x.length < 4 || y.length < 4) return false;
+  return String(text || '').split(/[\n.;→!]+/u)
+    .filter((seg) => /[/,]/.test(seg))
+    .some((seg) => { const low = seg.toLowerCase().replace(/[^а-яіїєґa-z\s/,]/gu, ''); return low.includes(x) && low.includes(y); });
+}
+
+export function mergeSiblingCourses(rows, text = '') {
+  const kept = [];
+  for (const row of rows) {
+    const free = row.mode === 'course' && !row.coordinates && row.destination_coordinates;
+    const host = free && kept.find((k) => k.mode === 'course' && !k.coordinates && k.destination_coordinates
+      && typeOf(k) === typeOf(row) && (!k.target_id || !row.target_id || k.target_id === row.target_id)
+      && ([k.destination_coordinates, ...(k.waypoints_coordinates || [])].some((p) => distanceKm(p, row.destination_coordinates) <= 35)
+        || (distanceKm(k.destination_coordinates, row.destination_coordinates) <= 120 && listedTogether(text, k.target_point, row.target_point))));
+    if (!host) { kept.push(row); continue; }
+    if (distanceKm(host.destination_coordinates, row.destination_coordinates) < 1) {
+      host.count = (Number(host.count) || 1) + (Number(row.count) || 1);
+    } else {
+      host.waypoints_coordinates = [...(host.waypoints_coordinates || []), { ...row.destination_coordinates, name: row.target_point }].slice(0, 8);
+      host.count = Math.max(Number(host.count) || 1, Number(row.count) || 1);
+    }
+  }
+  return kept;
+}
+/**
+ * Пост «Реактивний → Павлоград» + карта з іконкою: ШІ дає рядок-курс без позиції і рядок-іконку
+ * без курсу — це одна ціль. Курс переносимо на іконку (той самий id, або єдина іконка того типу).
+ */
+export function mergeCourseIntoMap(rows) {
+  const icons = rows.filter((r) => r.position_source === 'map' && !r.destination_coordinates && r.mode !== 'clear');
+  if (!icons.length) return rows;
+  const drop = new Set();
+  for (const row of rows) {
+    if (row.mode !== 'course' || row.coordinates || !row.destination_coordinates) continue;
+    const free = icons.filter((i) => !i.destination_coordinates);
+    const sameId = row.target_id ? free.filter((i) => i.target_id === row.target_id) : [];
+    const sameType = free.filter((i) => typeOf(i) === typeOf(row));
+    const icon = sameId[0] || (sameType.length >= 1 ? sameType[0] : null);
+    if (!icon) continue;
+    icon.destination_coordinates = row.destination_coordinates;
+    icon.target_point = row.target_point;
+    if (row.waypoints_coordinates) icon.waypoints_coordinates = row.waypoints_coordinates;
+    if (icon.course_deg == null && row.course_deg != null) icon.course_deg = row.course_deg;
+    icon.target_id = icon.target_id || row.target_id;
+    if ((Number(row.count) || 1) > (Number(icon.count) || 1)) icon.count = row.count;
+    drop.add(row);
+  }
+  return drop.size ? rows.filter((r) => !drop.has(r)) : rows;
 }

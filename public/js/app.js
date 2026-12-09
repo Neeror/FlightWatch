@@ -171,7 +171,7 @@ function markerPath(marker,dest){
   return dest?[{lat:dest.lat,lon:dest.lon}]:[];
 }
 /** Від бази по ламаній: на кожній точці повертаємо на наступну, після останньої — переліт ≤80 км. */
-function walkPath(anchor,path,travelled,hd){
+function walkPath(anchor,path,travelled,hd,cap=REAL_MAX_OVERSHOOT_KM){
   let from=anchor,course=hd,left=travelled;
   for(const p of path){
     const d=haversineKm(from,p);
@@ -180,7 +180,7 @@ function walkPath(anchor,path,travelled,hd){
     if(left<=d)return{pt:left>0?destPoint(from,course,left):from,course};
     left-=d;from=p;
   }
-  return{pt:left>0?destPoint(from,course,Math.min(REAL_MAX_OVERSHOOT_KM,left)):from,course};
+  return{pt:left>0?destPoint(from,course,Math.min(cap,left)):from,course};
 }
 function markerTarget(marker){
   const t=markerType(marker.type);
@@ -980,11 +980,13 @@ function loop(now){
       const ageH=Math.max(0,serverNow()-tg.anchorAt)/3600000;
       const travelled=tg.lost||tg.estimated||tg.still?0:ageH*tg.sp;
       let pt=anchor,course=tg.hd;
+      // Ракета/КАБ на точці призначення — це удар: далі не летить; дрон проскакує небагато.
+      const overCap=tg.t.role==='msl'||tg.t.id==='kab'?2:25;
       if(tg.path&&tg.path.length){
         // По шляху від бази: точка призначення, далі наступні міста; після кінця — переліт ≤80 км.
-        ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd));
+        ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd,overCap));
       }else if(travelled>0){
-        pt=destPoint(anchor,tg.hd,Math.min(REAL_MAX_OVERSHOOT_KM,travelled));
+        pt=destPoint(anchor,tg.hd,Math.min(overCap,travelled));
       }
       const flying=travelled>0;
       const sNow=serverNow();

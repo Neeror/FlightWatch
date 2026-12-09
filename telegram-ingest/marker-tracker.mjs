@@ -313,7 +313,9 @@ function crossChannelCourse(state, payload, target, destination, at, claimed) {
   const channel = String(payload.channelId ?? '');
   let best = null, bestKm = Infinity;
   for (const m of recallableMarkers(state)) {
-    if (claimed.has(m.id) || m.kind !== kind || String(m.channelId ?? '') === channel) continue;
+    // «✈️БпЛА» загального каналу й реактивний з обласного — часто той самий дрон
+    const sameKind = m.kind === kind || (m.kind === 'jet' && kind === 'uav') || (m.kind === 'uav' && kind === 'jet');
+    if (claimed.has(m.id) || !sameKind || String(m.channelId ?? '') === channel) continue;
     if (at - m.lastSeenAt > 12 * 60_000 || at < m.lastSeenAt - 60_000) continue;
     const here = positionAt(m, at) || m.position;
     const km = Math.min(m.destination ? haversineKm(m.destination, destination) : Infinity, here ? haversineKm(here, destination) : Infinity);
@@ -433,7 +435,9 @@ function walk(marker, elapsedKm) {
     bearing = (initialBearing(point, from) + 180) % 360;
     from = point;
   }
-  const over = Math.min(TRACKER_CONFIG.maxOvershootKm, left);
+  // Ракета чи КАБ на точці призначення — це ціль удару: далі не летить. Дрон може проскочити трохи далі.
+  const cap = marker.kind === 'missile' || marker.kind === 'kab' ? 2 : Math.min(25, TRACKER_CONFIG.maxOvershootKm);
+  const over = Math.min(cap, left);
   return { pos: over > 0 ? destinationPoint(from, bearing, over) : from, bearing, remaining: [] };
 }
 
@@ -552,8 +556,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
     let byId = targetId ? state.markers[targetId] || null : null;
     // Збиту/скасовану ціль не воскрешаємо; зникла за часом — та сама ціль, відроджуємо.
     if (byId && isDeleted(byId) && byId.deletedReason !== 'timeout') byId = null;
+    let viaReply = false;
     if (!byId && !isClearStatus(target)) {
       byId = replyMarker(state, payload, target, targets.length, claimed);
+      viaReply = Boolean(byId);
       if (byId) logs.push(`reply chain → ${byId.id}`);
     }
     const rawMode = String(target.mode || '').toLowerCase();
@@ -594,6 +600,13 @@ export function processIngest(inputState, payload, now = Date.now()) {
       const here = positionAt(byId, at) || byId.position;
       const km = haversineKm(here, position);
       const limit = Math.max(60, (profileFor(byId)[1] * 1.6) * Math.max(0, at - (byId.t0 || at)) / 3_600_000);
+      if (km > limit && viaReply) {
+        // Гілка відповідей веде ту саму ціль, а назва знайшлась як село-тезка далеко: точку ігноруємо.
+        logs.push(`reply jump ${byId.id} ${Math.round(km)} km — position ignored`);
+        noteMessage(byId, payload);
+        claimed.add(byId.id);
+        continue;
+      }
       if (km > limit) { logs.push(`id jump ${byId.id} ${Math.round(km)} km — new target`); byId = null; }
     }
 

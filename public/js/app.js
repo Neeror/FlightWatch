@@ -962,7 +962,29 @@ function renderTargets(force=false){
   lastTargetPaint=now;paintTargets();
 }
 
-const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,TURN_DEG_PER_SEC=35,PURSUIT_LEAD_S=25,PURSUIT_MAX_GAP_KM=8;
+const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,PURSUIT_LEAD_S=25,PURSUIT_MAX_GAP_KM=8;
+/* «Нишпорення» по курсу: реальна ціль не летить по лінійці — траєкторія плавно гуляє вбік
+   (дві хвилі з різним періодом, фаза своя для кожної цілі), ніс іде за фактичним рухом.
+   amp — км убік, per — км шляху на одну хвилю, turn — макс. °/с повороту носа. */
+const FLIGHT_FEEL={
+  uav:{amp:[.9,.3],per:[46,17],turn:22},
+  msl:{amp:[.45,.15],per:[70,25],turn:30},
+  kab:{amp:[0,0],per:[1,1],turn:30},
+};
+function flightFeel(tg){ return tg.t.id==='kab'?FLIGHT_FEEL.kab:FLIGHT_FEEL[tg.t.role]||FLIGHT_FEEL.uav; }
+function idSeed(id){ let h=2166136261; for(const c of String(id||''))h=Math.imul(h^c.charCodeAt(0),16777619); return (h>>>0)/4294967296*Math.PI*2; }
+/** Бокове зміщення від осі шляху (км) на момент tMs: фаза від абсолютного часу, тож нова база з сервера не смикає ціль убік. */
+function weaveKm(tg,tMs){
+  if(!tg.sp)return 0;
+  const f=flightFeel(tg),km=tMs/3600000*tg.sp,s=tg.seed??=idSeed(tg.markerId);
+  return f.amp[0]*Math.sin(km/f.per[0]*Math.PI*2+s)+f.amp[1]*Math.sin(km/f.per[1]*Math.PI*2+s*2.3);
+}
+/** Кут змійки відносно осі шляху (°) — щоб нова ціль з'являлась носом уздовж своєї траєкторії. */
+function weaveAngle(tg,tMs){
+  if(!tg.sp)return 0;
+  const dKm=0.5,dMs=dKm/tg.sp*3600000;
+  return Math.atan2(weaveKm(tg,tMs+dMs)-weaveKm(tg,tMs),dKm)*180/Math.PI;
+}
 let snapTargetsUntil=0;
 let last=performance.now(),lastStep=0;
 function loop(now){
@@ -984,14 +1006,24 @@ function loop(now){
       }else if(travelled>0){
         pt=destPoint(anchor,tg.hd,Math.min(REAL_MAX_OVERSHOOT_KM,travelled));
       }
+      const flying=travelled>0;
+      const sNow=serverNow();
+      const axisPt=pt;
+      if(flying)pt=destPoint(axisPt,course+90,weaveKm(tg,sNow));
       const cur={lat:tg.la,lon:tg.lo};
       const gap=tg.vh==null?Infinity:haversineKm(cur,pt);
+      const feel=flightFeel(tg);
+      // Поворот як у літака в крені: кутова швидкість плавно набирається і спадає,
+      // а не «ривок на максимум — різка зупинка».
       const turnTo=(want)=>{
-        let delta=((want-tg.vh+540)%360)-180;
-        const maxTurn=TURN_DEG_PER_SEC*dt/1000;
-        tg.vh=(tg.vh+Math.max(-maxTurn,Math.min(maxTurn,delta))+360)%360;
+        const delta=((want-tg.vh+540)%360)-180;
+        const wantRate=Math.max(-feel.turn,Math.min(feel.turn,delta*0.9));
+        tg.turnRate=(tg.turnRate||0)+(wantRate-(tg.turnRate||0))*Math.min(1,dt/450);
+        let step=tg.turnRate*dt/1000;
+        if(Math.abs(step)>Math.abs(delta))step=delta;
+        tg.vh=(tg.vh+step+360)%360;
       };
-      if(snapTargetsUntil>now||tg.vh==null){ tg.lo=pt.lon; tg.la=pt.lat; tg.vh=course; }
+      if(snapTargetsUntil>now||tg.vh==null){ tg.lo=pt.lon; tg.la=pt.lat; tg.vh=(course+(flying?weaveAngle(tg,sNow):0)+360)%360; tg.turnRate=0; }
       else if(travelled<=0||gap>PURSUIT_MAX_GAP_KM){
         // стоїть, втрачена або новий фікс далеко — підтягуємось плавно (~1 с), ніс — за курсом
         const k=Math.min(1,dt/900);
@@ -1002,7 +1034,8 @@ function loop(now){
         // «Пілот»: летимо за носом, ніс доводимо на точку трохи попереду розрахункового шляху.
         // Новий курс із каналу чи поворот на наступне місто — плавна дуга, а не злам.
         const lead=Math.max(1.2,tg.sp/3600*PURSUIT_LEAD_S);
-        const aim=destPoint(pt,course,lead);
+        // ціль «дивиться» вперед по своїй змійці: точка на осі шляху попереду + зміщення на той момент
+        const aim=destPoint(destPoint(axisPt,course,lead),course+90,weaveKm(tg,sNow+lead/tg.sp*3600000));
         turnTo(bearingTo(cur,aim));
         const along=gap*Math.cos(rad(bearingTo(cur,pt)-tg.vh));
         const kmPerS=tg.sp/3600*(1+Math.max(-.7,Math.min(1.5,along/lead)));
@@ -1015,9 +1048,7 @@ function loop(now){
       tg.lo+=sin*tg.sp*hrs/(111*Math.cos(tg.la*Math.PI/180));
       tg.hd+=Math.sin(now/2600+i)*0.028*(dt/16.667);
     }
-    // БпЛА трохи «гуляє» по курсу (±2°) — живіше, ніж ідеально рівна лінія; ракети — рівно.
-    const sway=tg.real&&tg.t.role==='uav'&&!tg.still&&!tg.lost?2*Math.sin(now/2800+(tg.swaySeed??=Math.random()*6.28)):0;
-    const r=((tg.real&&tg.vh!=null?tg.vh:tg.hd)+sway)*Math.PI/180;
+    const r=(tg.real&&tg.vh!=null?tg.vh:tg.hd)*Math.PI/180;
     tg.cos=Math.cos(r);tg.sin=Math.sin(r);
     tg.wx=lon2x(tg.lo,Z8);tg.wy=lat2y(tg.la,Z8);
     const expired=!tg.real&&now-tg.born>210000;

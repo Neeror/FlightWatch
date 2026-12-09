@@ -55,6 +55,41 @@ export function canonicalRegion(value) {
   return raw;
 }
 
+// Кардинальні напрямки у полі «звідки» («із заходу», «з півночі», «пн-сх»): це не точка,
+// а сторона, з якої ціль заходить. Повертаємо КУРС руху (куди летить), тобто протилежний бік.
+const CARD_N = /^(північ|півночі|північно|північний|північного|північному|північна|північної|пн)$/;
+const CARD_S = /^(південь|півдня|південно|південний|південного|південному|південна|південної|пд)$/;
+const CARD_E = /^(схід|сходу|східно|східний|східного|східному|східна|східної|сх)$/;
+const CARD_W = /^(захід|заходу|західно|західний|західного|західному|західна|західної|зх)$/;
+const CARD_COMBO = { пнсх: 'NE', пнзх: 'NW', пдсх: 'SE', пдзх: 'SW' };
+const CARD_PREP = new Set(['', 'з', 'зі', 'зо', 'від', 'с', 'на']);
+
+/**
+ * «захід», «з заходу», «північно-східний», «пн-зх» → курс руху цілі (градуси), або null,
+ * якщо це не чистий напрямок (напр. назва міста «Південне» лишиться нерозпізнаною).
+ */
+export function cardinalCourse(name) {
+  const text = normalizeName(name);
+  if (!text) return null;
+  const axes = { N: false, S: false, E: false, W: false };
+  for (const token of text.split(' ')) {
+    if (CARD_PREP.has(token)) continue;
+    if (CARD_COMBO[token]) { for (const a of CARD_COMBO[token]) axes[a] = true; continue; }
+    if (CARD_N.test(token)) axes.N = true;
+    else if (CARD_S.test(token)) axes.S = true;
+    else if (CARD_E.test(token)) axes.E = true;
+    else if (CARD_W.test(token)) axes.W = true;
+    else return null; // стороннє слово — це не чистий напрямок, а місце
+  }
+  let from = null;
+  if (axes.N && axes.E) from = 45; else if (axes.N && axes.W) from = 315;
+  else if (axes.S && axes.E) from = 135; else if (axes.S && axes.W) from = 225;
+  else if (axes.N) from = 0; else if (axes.S) from = 180;
+  else if (axes.E) from = 90; else if (axes.W) from = 270;
+  if (from == null) return null;
+  return (from + 180) % 360; // заходить із цього боку → летить у протилежний
+}
+
 /** Повертає { lat, lon, label } напрямку заходу або null, якщо це не назва краю. */
 export function directionPoint(name) {
   const text = normalizeName(name);

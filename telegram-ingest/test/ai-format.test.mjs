@@ -125,3 +125,21 @@ test('«Покровське» (село на Дніпропетровщині) 
   assert.equal(findLocation('Покровська', null).matchedName, 'Покровськ');
   assert.equal(findLocation('Запоріжжю', null).matchedName, 'Запоріжжя');
 });
+
+test('кардинальний напрямок у полі «звідки» → курс заходу, не плутаємо з містом', async () => {
+  const { cardinalCourse } = await import('../directions.mjs');
+  assert.equal(cardinalCourse('захід'), 90);       // із заходу → летить на схід
+  assert.equal(cardinalCourse('з заходу'), 90);
+  assert.equal(cardinalCourse('зі сходу'), 270);
+  assert.equal(cardinalCourse('з півночі'), 180);
+  assert.equal(cardinalCourse('з півдня'), 0);
+  assert.equal(cardinalCourse('північний схід'), 225);
+  assert.equal(cardinalCourse('з північного сходу'), 225);
+  assert.equal(cardinalCourse('пд-зх'), 45);
+  // назви міст і сторонні слова не чіпаємо
+  assert.equal(cardinalCourse('Південне'), null);
+  assert.equal(cardinalCourse('Східне'), null);
+  assert.equal(cardinalCourse("Куп'янськ"), null);
+  assert.equal(cardinalCourse("захід Куп'янська"), null);
+  assert.equal(cardinalCourse('море'), null);
+});

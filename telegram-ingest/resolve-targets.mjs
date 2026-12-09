@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import { findLocation } from './gazetteer.mjs';
 import { georeference, imageSize, bearingDeg, validXY } from './map-georef.mjs';
-import { directionPoint, canonicalRegion } from './directions.mjs';
+import { directionPoint, canonicalRegion, cardinalCourse } from './directions.mjs';
 import { isDeepEnemyArea } from './occupied.mjs';
 import { mapIgnoresOccupied } from './channel-profiles.mjs';
 
@@ -192,8 +192,12 @@ export async function resolveTargets(analysis, payload, context, { resolveName, 
     // Звідки заходить: край («з Брянщини») — напрямок; населений пункт — позиція.
     if (target.from_location) {
       const dir = directionPoint(target.from_location);
+      const card = dir ? null : cardinalCourse(target.from_location);
       if (dir) cleaned.from_coordinates = { lat: dir.lat, lon: dir.lon };
-      else if (mode === 'course' && !mapPos) {
+      else if (card != null) {
+        // «із заходу», «з пн-сх» → курс заходу, якщо явного курсу ще немає
+        if (cleaned.course_deg == null) cleaned.course_deg = card;
+      } else if (mode === 'course' && !mapPos) {
         const from = await resolveName(target.from_location, { ...target, region }, anchor);
         if (from?.ok) cleaned.coordinates = from.coordinates;
       }

@@ -196,6 +196,8 @@ function markerTarget(marker){
     born:performance.now() };
 }
 function syncMarkerTarget(marker){
+  // зниклі цілі не показуємо — сервер тримає їх у пам'яті й поверне, якщо про них знову напишуть
+  if(marker.status==='lost'||marker.status==='deleted'){removeMarker(marker.id);return null;}
   const pos=markerPosition(marker);
   if(!pos)return null;
   const existing=targets.find(t=>t.real&&t.markerId===marker.id);

@@ -176,6 +176,10 @@ function markersForReply(state, payload) {
 }
 const isDeleted = (m) => m?.status === 'deleted';
 function liveMarkers(state) { return Object.values(state.markers).filter((m) => !isDeleted(m)); }
+/** Живі цілі плюс ті, що зникли за часом і ще 10 хв лежать у пам'яті — нове повідомлення їх повертає. */
+function recallableMarkers(state) {
+  return Object.values(state.markers).filter((m) => !isDeleted(m) || m.deletedReason === 'timeout');
+}
 
 /**
  * М'яке видалення: ціль зникає з мапи одразу, але ще softDeleteMs лежить у стані.
@@ -199,7 +203,7 @@ function nextAlarm(state, now) {
     if (isDeleted(m)) return [(m.deletedAt || now) + TRACKER_CONFIG.softDeleteMs];
     const c = staleConfig(m);
     const seen = new Date(m.lastSeenAt).getTime();
-    return [seen + c.lostAfterMs, seen + c.deleteAfterMs];
+    return [seen + c.lostAfterMs];
   }).filter((n) => n > now);
   return times.length ? Math.min(...times) : null;
 }
@@ -225,7 +229,7 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
   const radius = Math.min(80, Math.max(TRACKER_CONFIG.mergeRadiusKm, 2.5 * errKm));
   // Порівнюємо з розрахунковою позицією на момент повідомлення: шахед за 10 хв пролітає 25+ км.
   let best = null, bestKm = Infinity;
-  for (const m of liveMarkers(state)) {
+  for (const m of recallableMarkers(state)) {
     // ціль, уже взята цим повідомленням, — інша іконка тієї ж карти, не зливаємо
     if (!kindFits(m.kind, kind) || m.estimated || claimed.has(m.id)) continue;
     const here = positionAt(m, at) || m.position;
@@ -266,7 +270,7 @@ export function approachPoint(destination, course = null) {
 /** Той самий «курс на X» з іншого каналу — це та сама ціль, а не нова. */
 function sameCourseMarker(state, target, destination, at, claimed = new Set()) {
   const kind = kindOf(target);
-  return liveMarkers(state).find((m) => kindFits(m.kind, kind) && !claimed.has(m.id)
+  return recallableMarkers(state).find((m) => kindFits(m.kind, kind) && !claimed.has(m.id)
     && m.destination
     && haversineKm(m.destination, destination) <= 15
     && at - m.lastSeenAt <= 20 * 60_000) || null;
@@ -282,7 +286,7 @@ function courseSuccessor(state, payload, target, destination, at, claimed) {
   const channel = String(payload.channelId ?? '');
   const region = String(target.region || payload.region || '').toLowerCase().trim();
   let best = null, bestKm = Infinity;
-  for (const m of liveMarkers(state)) {
+  for (const m of recallableMarkers(state)) {
     if (claimed.has(m.id) || !kindFits(m.kind, kind) || !m.destination) continue;
     if (String(m.channelId ?? '') !== channel) continue;
     if (at - m.lastSeenAt > TRACKER_CONFIG.chainWindowMs || at < m.lastSeenAt - 60_000) continue;
@@ -647,6 +651,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
       const textFresh = marker.textAt && at - marker.textAt < TRACKER_CONFIG.snapshotTextGraceMs;
       if (target.map_snapshot && textFresh) {
         // текстовий канал щойно дав точне місце — груба точка з загальної карти (±20–40 км) його не зсуває
+        revive(marker);
         marker.lastSeenAt = Math.max(marker.lastSeenAt || 0, at);
         marker.updatedAt = now;
         logs.push(`map fix kept text position for ${marker.id}`);
@@ -713,11 +718,10 @@ export function processAlarm(inputState, now = Date.now()) {
     }
     const age = now - marker.lastSeenAt, c = staleConfig(marker);
     const lifeMs = (marker.lifeMin || TRACKER_CONFIG.defaultLifeMin) * 60_000;
-    if (age >= c.deleteAfterMs || now - marker.createdAt >= lifeMs + c.deleteAfterMs) {
+    // Без нових повідомлень ціль зникає з мапи одразу (без «втрачено зв'язок»),
+    // а ще softDeleteMs лежить у пам'яті, поки її не видалить наступний alarm.
+    if (age >= c.lostAfterMs || marker.status === 'lost' || now - marker.createdAt >= lifeMs + c.lostAfterMs) {
       events.push(softDelete(marker, 'timeout', now));
-    } else if (age >= c.lostAfterMs && marker.status === 'active') {
-      marker.status = 'lost';
-      events.push(event('marker:update', marker));
     }
   }
   return { state, events, nextAlarmAt: nextAlarm(state, now) };
@@ -731,7 +735,7 @@ function futurePathFrom(marker, now) {
 
 export function serializeMarkers(state, now = Date.now()) {
   return Object.values(state?.markers || {})
-    .filter((m) => m.status !== 'deleted')
+    .filter((m) => m.status !== 'deleted' && m.status !== 'lost')
     .map((marker) => {
       const pos = positionAt(marker, now) || marker.position;
       return {

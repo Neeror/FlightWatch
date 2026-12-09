@@ -70,7 +70,8 @@ const TYPES=[
   {id:'x101',cat:'РАКЕТИ',n:'Крилата ракета',f:'x-101.svg',c:'#00c9cc',role:'msl',sp:[720,890],alt:[50,300]},
   {id:'band',cat:'РАКЕТИ',n:'Ракета «Бандероль»',f:'Banderolsayt.svg',c:'#e02020',role:'msl',sp:[520,620],alt:[100,500]},
   {id:'ball',cat:'РАКЕТИ',n:'Балістика',f:'Iskander.svg',c:'#6b6b3a',role:'msl',sp:[2400,3800],alt:[9000,45000]},
-  {id:'kab',cat:'ІНШЕ',n:'КАБ',f:'KAB.svg',c:'#5d6b48',role:'kab',sp:[600,800],alt:[1500,6000]}
+  {id:'kab',cat:'ІНШЕ',n:'КАБ',f:'KAB.svg',c:'#5d6b48',role:'kab',sp:[600,800],alt:[1500,6000]},
+  {id:'unknown',cat:'ІНШЕ',n:'Невідома ціль',f:'unknown.svg',c:'#6e6e6e',role:'uav',sp:[150,195],alt:[500,3000],noDemo:true}
 ];
 const iconURL=t=>'/' + t.f.split('/').map(encodeURIComponent).join('/');
 const ROLE={uav:['БпЛА','#3a3a3a'],msl:['Ракети','#d13a2a'],kab:['КАБ','#5d6b48']};
@@ -152,6 +153,7 @@ function markerType(type){
   if(/розвід|орлан|zala|supercam|мерлін/.test(s)) return TYPES.find(t=>t.id==='recon')||TYPES[0];
   if(/молнія|молния/.test(s)) return TYPES.find(t=>t.id==='molnia')||TYPES[0];
   if(/fpv/.test(s)) return TYPES.find(t=>t.id==='fpv')||TYPES[0];
+  if(!s||/unknown|невідом|неизвест/.test(s)) return TYPES.find(t=>t.id==='unknown')||TYPES[0];
   return TYPES.find(t=>t.id==='shahed')||TYPES[0];
 }
 function markerPosition(marker){ return marker?.pos || marker?.position || null; }
@@ -783,7 +785,7 @@ async function loadTargetIcons(){
 }
 
 function spawn(quiet){
-  const t=pick(TYPES);
+  const t=pick(TYPES.filter(x=>!x.noDemo));
   let lo,la,hd,r=Math.random();
   if(t.role==='avia'||t.id==='kab'||t.id==='fpv'||t.id==='molnia'){
     const edge=occRings[0]?.length ? occRings[0] : SPAWN_EDGE;

@@ -25,6 +25,8 @@ export const TRACKER_CONFIG = Object.freeze({
   chainWindowMs: 20 * 60_000,
   /** Ціль із загальної карти, яку текстовий канал підтвердив нещодавно, новий знімок не прибирає. */
   snapshotTextGraceMs: 10 * 60_000,
+  // ШІ інколи пропускає іконку на одній карті — прибираємо лише після стількох карт поспіль без неї
+  snapshotMissLimit: 2,
   stale: Object.freeze({
     uav: Object.freeze({ lostAfterMs: 12 * 60_000, deleteAfterMs: 25 * 60_000 }),
     jet: Object.freeze({ lostAfterMs: 10 * 60_000, deleteAfterMs: 20 * 60_000 }),
@@ -107,6 +109,17 @@ export function typeKey(target) {
   if (/х[- ]?101|kh[- ]?101|х[- ]?555|х[- ]?55\b|калібр|kalibr|крилат|крилата|ракет|missile/.test(s)) return 'x101';
   if (/шахед|shahed|герань|geran|мопед|дрон|бпла|uav/.test(s)) return 'shahed';
   return 'other';
+}
+
+/** Невідомий тип («ціль», «unknown») може бути будь-якою з відомих — зливаємо з нею. */
+function kindFits(markerKind, kind) { return markerKind === kind || markerKind === 'other' || kind === 'other'; }
+
+/** Канал уточнив тип цілі, яку досі знали як «невідому», — беремо уточнений. */
+function upgradeType(marker, target) {
+  if (marker.kind !== 'other' || kindOf(target) === 'other') return;
+  marker.kind = kindOf(target);
+  marker.type = labelType(target);
+  marker.typeKey = typeKey(target);
 }
 
 function kindOf(target) {
@@ -214,7 +227,7 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
   let best = null, bestKm = Infinity;
   for (const m of liveMarkers(state)) {
     // ціль, уже взята цим повідомленням, — інша іконка тієї ж карти, не зливаємо
-    if (m.kind !== kind || m.estimated || claimed.has(m.id)) continue;
+    if (!kindFits(m.kind, kind) || m.estimated || claimed.has(m.id)) continue;
     const here = positionAt(m, at) || m.position;
     const km = Math.min(haversineKm(here, position), haversineKm(m.position, position));
     if (km <= radius && km < bestKm) { best = m; bestKm = km; }
@@ -253,7 +266,7 @@ export function approachPoint(destination, course = null) {
 /** Той самий «курс на X» з іншого каналу — це та сама ціль, а не нова. */
 function sameCourseMarker(state, target, destination, at, claimed = new Set()) {
   const kind = kindOf(target);
-  return liveMarkers(state).find((m) => m.kind === kind && !claimed.has(m.id)
+  return liveMarkers(state).find((m) => kindFits(m.kind, kind) && !claimed.has(m.id)
     && m.destination
     && haversineKm(m.destination, destination) <= 15
     && at - m.lastSeenAt <= 20 * 60_000) || null;
@@ -270,7 +283,7 @@ function courseSuccessor(state, payload, target, destination, at, claimed) {
   const region = String(target.region || payload.region || '').toLowerCase().trim();
   let best = null, bestKm = Infinity;
   for (const m of liveMarkers(state)) {
-    if (claimed.has(m.id) || m.kind !== kind || !m.destination) continue;
+    if (claimed.has(m.id) || !kindFits(m.kind, kind) || !m.destination) continue;
     if (String(m.channelId ?? '') !== channel) continue;
     if (at - m.lastSeenAt > TRACKER_CONFIG.chainWindowMs || at < m.lastSeenAt - 60_000) continue;
     const mRegion = String(m.region || '').toLowerCase().trim();
@@ -564,6 +577,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
         continue;
       }
       revive(marker);
+      upgradeType(marker, target);
       if (chained && marker.destination && destination) {
         // Ціль долетіла до попереднього X і повернула на Y. Орієнтовну позицію підтягуємо до X:
         // канал пише новий курс, коли ціль уже там.
@@ -629,7 +643,16 @@ export function processIngest(inputState, payload, now = Date.now()) {
         logs.push(`stale fix ignored for ${marker.id}: ${source}`);
         continue;
       }
-      applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing, errKm);
+      upgradeType(marker, target);
+      const textFresh = marker.textAt && at - marker.textAt < TRACKER_CONFIG.snapshotTextGraceMs;
+      if (target.map_snapshot && textFresh) {
+        // текстовий канал щойно дав точне місце — груба точка з загальної карти (±20–40 км) його не зсуває
+        marker.lastSeenAt = Math.max(marker.lastSeenAt || 0, at);
+        marker.updatedAt = now;
+        logs.push(`map fix kept text position for ${marker.id}`);
+      } else {
+        applyFix(marker, position, at, fixSource, explicitSpeed, explicitBearing, errKm);
+      }
       noteMessage(marker, payload);
       events.push(event('marker:update', marker));
     }
@@ -660,7 +683,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
     marker.count = Math.max(marker.count || 1, parseCount(target.count));
     marker.channelId = payload.channelId ?? marker.channelId;
     // ціль, яку востаннє бачили лише на загальній карті каналу, належить його «знімку»
-    if (target.map_snapshot) marker.snapshotOf = String(payload.channelId ?? '');
+    if (target.map_snapshot) { marker.snapshotOf = String(payload.channelId ?? ''); marker.snapshotMiss = 0; }
     else marker.textAt = at;
     marker.updatedAt = now;
   }
@@ -671,7 +694,9 @@ export function processIngest(inputState, payload, now = Date.now()) {
     const channel = String(payload.channelId ?? '');
     for (const m of liveMarkers(state)) {
       const confirmed = m.textAt && at - m.textAt < TRACKER_CONFIG.snapshotTextGraceMs;
-      if (m.snapshotOf === channel && !claimed.has(m.id) && !confirmed) events.push(softDelete(m, 'snapshot', now));
+      if (m.snapshotOf !== channel || claimed.has(m.id) || confirmed) continue;
+      m.snapshotMiss = (m.snapshotMiss || 0) + 1;
+      if (m.snapshotMiss >= TRACKER_CONFIG.snapshotMissLimit) events.push(softDelete(m, 'snapshot', now));
     }
   }
 

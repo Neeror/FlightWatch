@@ -92,3 +92,27 @@ test('загальна карта: іконки глибоко в окупова
   assert.equal(isDeepEnemyArea({ lat: 49.71, lon: 37.62 }), false);  // фронт біля Куп'янська
   assert.equal(isDeepEnemyArea({ lat: 46.75, lon: 33.5 }), false);   // лівобережжя біля Дніпра
 });
+
+test('межі окупації оновлюються свіжим файлом DeepState; битий файл їх не затирає', async () => {
+  const { refreshOccupied, isOccupied, occupiedDataDate } = await import('../occupied.mjs');
+  const square = (lon, lat) => ({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [[[lon, lat], [lon + 0.5, lat], [lon + 0.5, lat + 0.5], [lon, lat + 0.5], [lon, lat]]] } });
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(url);
+    if (url.endsWith('20261209.geojson')) return { ok: false };                       // сьогоднішнього ще нема
+    if (url.endsWith('20261208.geojson')) return { ok: true, json: async () => ({ features: [square(30, 50), square(31, 50), square(32, 50)] }) };
+    return { ok: false };
+  };
+  const r = await refreshOccupied({ fetchImpl, now: new Date('2026-12-09T08:00:00Z') });
+  assert.equal(r.updated, true);
+  assert.equal(r.date, '20261208');
+  assert.equal(occupiedDataDate(), '20261208');
+  assert.equal(isOccupied({ lat: 50.25, lon: 30.25 }), true);
+  assert.equal(isOccupied({ lat: 48.0, lon: 37.8 }), false);
+  // наступна перевірка того ж дня: вчорашній уже є — не тягнемо вдруге
+  const again = await refreshOccupied({ fetchImpl, now: new Date('2026-12-09T14:00:00Z') });
+  assert.equal(again.updated, false);
+  const broken = await refreshOccupied({ fetchImpl: async () => ({ ok: true, json: async () => ({ features: [] }) }), now: new Date('2026-12-10T08:00:00Z') });
+  assert.equal(broken.updated, false);
+  assert.equal(isOccupied({ lat: 50.25, lon: 30.25 }), true);
+});

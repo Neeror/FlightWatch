@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+  <!-- Невідома ціль: дельтоподібний силует носом угору (обертається за курсом) зі знаком питання -->
+  <path d="M256 36 L452 452 L256 372 L60 452 Z" fill="#6e6e6e" stroke="#1f1f1f" stroke-width="18" stroke-linejoin="round"/>
+  <text x="256" y="330" text-anchor="middle" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="190" fill="#ffffff">?</text>
+</svg>

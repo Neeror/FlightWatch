@@ -12,19 +12,23 @@ import { fileURLToPath } from 'node:url';
 
 const dataDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'data');
 
-function readRings(file) {
+function ringsOf(geo) {
   const out = [];
-  try {
-    const geo = JSON.parse(fs.readFileSync(path.join(dataDir, file), 'utf8'));
-    for (const feature of geo.features || [geo]) {
-      const g = feature.geometry || feature;
-      if (g?.type === 'Polygon') out.push(g.coordinates[0]);
-      else if (g?.type === 'MultiPolygon') for (const polygon of g.coordinates) out.push(polygon[0]);
-    }
-  } catch (error) {
-    console.warn(`[occupied] не вдалося прочитати ${file}:`, error.message);
+  for (const feature of geo?.features || [geo]) {
+    const g = feature?.geometry || feature;
+    if (g?.type === 'Polygon') out.push(g.coordinates[0]);
+    else if (g?.type === 'MultiPolygon') for (const polygon of g.coordinates) out.push(polygon[0]);
   }
   return out;
+}
+
+function readRings(file) {
+  try {
+    return ringsOf(JSON.parse(fs.readFileSync(path.join(dataDir, file), 'utf8')));
+  } catch (error) {
+    console.warn(`[occupied] не вдалося прочитати ${file}:`, error.message);
+    return [];
+  }
 }
 
 function inRing(lon, lat, ring) {
@@ -46,10 +50,12 @@ function segKm(lon, lat, a, b) {
 }
 
 let cache = null;
+let freshRings = null;   // свіжі межі з DeepState (refreshOccupied), інакше — файл із public/data
+let freshDate = null;
 function load() {
   if (cache) return cache;
   const occFile = (() => { try { return fs.readdirSync(dataDir).filter((f) => /^deepstatemap.*\.geojson$/i.test(f)).sort().at(-1); } catch { return null; } })();
-  const occupied = occFile ? readRings(occFile) : [];
+  const occupied = freshRings || (occFile ? readRings(occFile) : []);
   const border = readRings('ukraine-adm0-simplified.geojson');
   // Сітка вершин кордону (0.1°) — швидко знайти, чи лежить відрізок контуру DeepState на кордоні/узбережжі.
   const grid = new Map();
@@ -74,9 +80,38 @@ function load() {
       if (!nearBorder((a[0] + b[0]) / 2, (a[1] + b[1]) / 2)) front.push([a, b]);
     }
   }
-  cache = { occupied, border, front };
+  cache = { occupied, border, front, date: freshDate || occFile?.match(/(\d{8})/)?.[1] || null };
   return cache;
 }
+
+const DEEPSTATE_BASE = 'https://raw.githubusercontent.com/cyterat/deepstate-map-data/main/data/deepstatemap_data_';
+const ymd = (d) => `${d.getUTCFullYear()}${String(d.getUTCMonth() + 1).padStart(2, '0')}${String(d.getUTCDate()).padStart(2, '0')}`;
+
+/**
+ * Підтягує найсвіжіші межі окупації (той самий архів DeepState, що й мапа на сайті):
+ * сьогодні, інакше вчора/позавчора. Без мережі лишаються попередні межі.
+ */
+export async function refreshOccupied({ fetchImpl = globalThis.fetch, now = new Date() } = {}) {
+  for (let back = 0; back < 3; back += 1) {
+    const date = ymd(new Date(now.getTime() - back * 86_400_000));
+    if (date === freshDate) return { date, updated: false };
+    try {
+      const res = await fetchImpl(DEEPSTATE_BASE + date + '.geojson', { signal: AbortSignal.timeout(20_000) });
+      if (!res.ok) continue;
+      const rings = ringsOf(await res.json());
+      if (rings.length < 3) continue;   // порожній чи битий файл — не міняємо межі на нього
+      freshRings = rings;
+      freshDate = date;
+      cache = null;
+      return { date, updated: true, rings: rings.length };
+    } catch (error) {
+      if (back === 2) console.warn('[occupied] DeepState недоступний:', error.message);
+    }
+  }
+  return { date: load().date, updated: false };
+}
+
+export function occupiedDataDate() { return load().date; }
 
 function isSea(lat, lon) {
   return lat < 46.7 || (lon > 34.8 && lon < 39.3 && lat < 47.3);

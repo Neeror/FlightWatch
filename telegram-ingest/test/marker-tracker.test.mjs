@@ -351,9 +351,40 @@ test('загальна карта-знімок: та сама ціль злив�
   result = processIngest(result.state, post(2, [{ type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat: 51.85, lon: 31.35 }, location_name: 'Чернігів' }], { channelId: 'text' }), T + 60_000);
   // новий знімок через 5 хв: Бердичів зсунувся на ~55 км, Вознесенська й Чернігова немає
   result = processIngest(result.state, post(3, [jet(49.80, 27.99)], { channelId: 'strat' }), T + 300_000);
+  // один пропуск — ще не видаляємо: ШІ міг не помітити іконку
+  assert.equal(Object.keys(alive(result.state)).length, 3);
+  assert.ok(!result.events.some((e) => e.type === 'marker:delete'));
+  result = processIngest(result.state, post(4, [jet(49.82, 28.1)], { channelId: 'strat' }), T + 600_000);
   const left = Object.values(alive(result.state));
-  assert.equal(left.length, 2, 'Бердичів злився, Вознесенськ прибраний, Чернігів підтверджений текстом лишився');
-  assert.ok(left.some((m) => Math.abs(m.position.lon - 27.99) < 0.05));
+  assert.equal(left.length, 2, 'Бердичів злився, Вознесенськ прибраний після двох карт, Чернігів підтверджений текстом лишився');
+  assert.ok(left.some((m) => Math.abs(m.position.lon - 28.1) < 0.05));
   assert.ok(left.some((m) => m.location === 'Чернігів'));
   assert.ok(result.events.some((e) => e.type === 'marker:delete' && e.reason === 'snapshot'));
+});
+
+test('ціль, пропущена на одній карті, лишається, якщо наступна карта її знову показує', () => {
+  const jet = (lat, lon) => ({ type: 'Ударний БпЛА', mode: 'over', coordinates: { lat, lon }, position_source: 'map', position_error_km: 25, map_snapshot: true });
+  let result = processIngest(createState(), post(1, [jet(48.0, 32.0), jet(50.0, 30.0)], { channelId: 'strat' }), T);
+  result = processIngest(result.state, post(2, [jet(48.05, 32.0)], { channelId: 'strat' }), T + 300_000);
+  result = processIngest(result.state, post(3, [jet(48.1, 32.0), jet(50.05, 30.0)], { channelId: 'strat' }), T + 600_000);
+  assert.equal(Object.keys(alive(result.state)).length, 2);
+  assert.ok(!result.events.some((e) => e.type === 'marker:delete'));
+});
+
+test('груба точка з загальної карти не зсуває ціль, щойно уточнену текстом', () => {
+  let result = processIngest(createState(), post(1, [{ type: 'Ударний БпЛА', mode: 'over', coordinates: { lat: 50.25, lon: 28.66 }, location_name: 'Житомир' }], { channelId: 'text' }), T);
+  const id = Object.keys(result.state.markers)[0];
+  result = processIngest(result.state, post(2, [{ type: 'Ударний БпЛА', mode: 'over', coordinates: { lat: 50.05, lon: 28.9 }, position_source: 'map', position_error_km: 30, map_snapshot: true }], { channelId: 'strat' }), T + 120_000);
+  assert.equal(Object.keys(alive(result.state)).length, 1);
+  assert.equal(result.state.markers[id].position.lat, 50.25);
+});
+
+test('невідома ціль зливається з відомою і бере її тип', () => {
+  let result = processIngest(createState(), post(1, [{ type: 'unknown', mode: 'over', coordinates: { lat: 47.6, lon: 32.8 }, location_name: 'Баштанка' }], { channelId: 'a' }), T);
+  const id = Object.keys(result.state.markers)[0];
+  assert.equal(result.state.markers[id].kind, 'other');
+  result = processIngest(result.state, post(2, [{ type: 'Ударний БпЛА', mode: 'over', coordinates: { lat: 47.62, lon: 32.75 } }], { channelId: 'b' }), T + 120_000);
+  assert.equal(Object.keys(alive(result.state)).length, 1);
+  assert.equal(result.state.markers[id].kind, 'uav');
+  assert.equal(result.state.markers[id].type, 'Ударний БпЛА');
 });

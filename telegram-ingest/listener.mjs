@@ -10,6 +10,7 @@ import input from "input";
 import { matchMessage } from "./matcher.mjs";
 import { validateAiConfig } from "./ai-processor.mjs";
 import { configurePipeline, queueAi, rememberMessage } from "./pipeline.mjs";
+import { refreshOccupied } from "./occupied.mjs";
 
 const { TelegramClient } = telegram;
 const { StringSession } = sessions;
@@ -147,6 +148,15 @@ function prune() {
   for (const [k, ts] of delivered) if (ts < deliveredCutoff) delivered.delete(k);
 }
 setInterval(prune, 10 * 60_000).unref?.();
+
+// Межі окупації для відсіву авіації з загальних карт: свіжі з DeepState на старті й кожні 6 год.
+async function refreshFront() {
+  const r = await refreshOccupied().catch((error) => ({ error }));
+  if (r?.updated) console.log(`[occupied] межі DeepState ${r.date} (${r.rings} полігонів)`);
+  else if (!r?.error) console.log(`[occupied] межі DeepState: ${r?.date || "файл із public/data"}`);
+}
+refreshFront();
+setInterval(refreshFront, 6 * 3600_000).unref?.();
 
 function emit(payload) {
   const line = JSON.stringify(payload);

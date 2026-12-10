@@ -44,6 +44,8 @@ if (!apiId || !apiHash || !phone) {
 validateAiConfig();
 
 const chats = Array.isArray(cfg.chats) ? cfg.chats : [];
+// Області, які мають свій обласний канал: там загальноукраїнські канали лише уточнюють.
+const coveredRegions = [...new Set(chats.map((c) => c.region).filter(Boolean))];
 if (!chats.length) {
   console.error("Порожній chats у config.json.");
   process.exit(1);
@@ -216,6 +218,7 @@ function buildPayload(message, meta, result, extra = {}) {
     chat: meta.label,
     chatRef: meta.ref,
     region: meta.region || null,
+    coveredRegions,
     matched: result.matched !== false,
     kind: result.kind,                 // alert | followup | edit | status | all | skip
     reason: result.reason || null,     // category | reply-to-tracked | status-only | edits-disabled | no-match

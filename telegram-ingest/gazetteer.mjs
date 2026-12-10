@@ -1,5 +1,6 @@
 import { cities } from '../public/data/locations.js';
 import { MAJOR_CITIES } from './major-cities.mjs';
+import { REGIONAL_PLACES } from './regional-places.mjs';
 
 // Keep this list in the same order as the exported `cities` groups in locations.js.
 // The length assertion below makes a silent group reorder/addition fail at startup.
@@ -151,6 +152,19 @@ function nearestMatch(matches, near) {
   return null;
 }
 
+const REGIONAL_INDEX = REGIONAL_PLACES.map(([name, lat, lon, region]) => ({
+  name, coords: [lat, lon], region, source: 'regional-verified', ...parseName(name),
+}));
+/** Перевірений пункт цієї області: точна назва або відмінок («Оріхова», «Василівку»). */
+function regionalPlace(query, region) {
+  const scoped = REGIONAL_INDEX.filter((p) => includesRegion(p.region, region));
+  const exact = scoped.find((p) => p.base === query.base);
+  if (exact) return exact;
+  const stems = new Set(stemVariants(query.base));
+  const hits = scoped.filter((p) => stemVariants(p.base).some((st) => stems.has(st)));
+  return hits.length === 1 ? hits[0] : null;
+}
+
 const MAJOR_INDEX = MAJOR_CITIES.map((city) => ({
   city,
   keys: new Set([city.name, ...city.aliases].flatMap((n) => stemVariants(n))),
@@ -175,6 +189,10 @@ export function findLocation(name, region, entries = GAZETTEER, context = {}) {
   if (entries === GAZETTEER) {
     const major = majorCity(query);
     if (major) return result(major, 'major-city');
+  }
+  if (entries === GAZETTEER && region) {
+    const local = regionalPlace(query, region);
+    if (local) return result(local, 'regional-verified');
   }
   const preparedEntries = entries.map((entry) => entry.base ? entry : ({ ...entry, ...parseName(entry.name) }));
   let pool = scopedEntries(preparedEntries, region, context.district || query.district, context.community || query.community);

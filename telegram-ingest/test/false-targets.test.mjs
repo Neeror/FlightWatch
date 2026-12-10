@@ -72,3 +72,43 @@ test('regional channel rejects a far namesake village and foreign regions', asyn
   const national = channelAwareResolver(far, null);
   assert.ok((await national('Росішки', {}, null)).ok);
 });
+
+const jet = (extra = {}) => ({ type: 'Реактивний БпЛА', region: 'Запорізька область', ...extra });
+const ZP = 'Запорізька область';
+
+test('national channel does not override the course of a target led by the regional channel', () => {
+  let { state } = processIngest(createState(), { channelId: 'zp', id: 1, region: ZP, text: 'Реактивний над Кущове на Райське',
+    ai: { targets: [jet({ mode: 'over', coordinates: { lat: 47.77, lon: 35.59 }, target_point: 'Райське', destination_coordinates: { lat: 47.9, lon: 35.7 } })] } }, T);
+  ({ state } = processIngest(state, { channelId: 'ua', id: 5, region: null, coveredRegions: [ZP], text: 'Реактивний курсом на Запоріжжя',
+    ai: { targets: [jet({ mode: 'course', target_point: 'Запоріжжя', destination_coordinates: { lat: 47.8388, lon: 35.1396 } })] } }, T + 60_000));
+  const all = live(state);
+  assert.equal(all.length, 1);
+  assert.equal(all[0].destination.label, 'Райське');
+});
+
+test('an exact text fix too far to reach in the elapsed time is another target', () => {
+  let { state } = processIngest(createState(), { channelId: 'zp', id: 1, region: ZP, text: 'Реактивний Кущове',
+    ai: { targets: [jet({ mode: 'over', coordinates: { lat: 47.77, lon: 35.59 } })] } }, T);
+  ({ state } = processIngest(state, { channelId: 'zp', id: 2, region: ZP, text: 'Акустика реактив Центр',
+    ai: { targets: [jet({ mode: 'over', coordinates: { lat: 47.8388, lon: 35.1396 } })] } }, T + 10_000));
+  assert.equal(live(state).length, 2);
+});
+
+test('a reply relocates a target whose only fix was a wrong namesake village', () => {
+  let { state } = processIngest(createState(), { channelId: 'zp', id: 1, region: ZP, text: 'Реактивний від Якимівки',
+    ai: { targets: [jet({ mode: 'over', coordinates: { lat: 48.92, lon: 36.48 } })] } }, T);
+  ({ state } = processIngest(state, { channelId: 'zp', id: 2, replyTo: 1, region: ZP, text: 'Повз Дружне',
+    ai: { targets: [jet({ mode: 'over', coordinates: { lat: 47.83, lon: 35.59 } })] } }, T + 60_000));
+  const all = live(state);
+  assert.equal(all.length, 1);
+  assert.ok(Math.abs(all[0].position.lat - 47.83) < 0.05);
+});
+
+test('«Дорозвідка» on a target hides it but keeps it recallable', () => {
+  let { state } = processIngest(createState(), { channelId: 'v', id: 1, text: 'Реактивний на Бар',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'course', target_point: 'Бар', destination_coordinates: { lat: 49.07, lon: 27.68 } }] } }, T);
+  const id = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'v', id: 2, replyTo: 1, text: 'Дорозвідка',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'clear', status: 'lost', target_id: id }] } }, T + 60_000));
+  assert.equal(state.markers[id].deletedReason, 'timeout');
+});

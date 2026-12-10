@@ -68,6 +68,7 @@ try {
   for (const it of items) {
     const r = regionOf.get(String(it.p.chatRef).toLowerCase());
     if (r !== undefined) it.p = { ...it.p, region: r };
+    it.p.coveredRegions = [...new Set([...regionOf.values()].filter(Boolean))];
   }
 } catch {}
 

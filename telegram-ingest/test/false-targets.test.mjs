@@ -145,3 +145,61 @@ test('An unresolved reply keeps the thread: the next "Вибух" finds the targ
     ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'clear', status: 'hit', region: 'Запорізька область' }] } }, T + 90_000));
   assert.equal(state.markers[id].deletedReason, 'cancelled');
 });
+
+test('A reply to a map post that produced several targets does not relocate any of them', () => {
+  let { state } = processIngest(createState(), { channelId: 'sa', id: 1, text: 'Приблизна ситуація',
+    ai: { targets: [
+      { type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat: 52.0, lon: 32.1 }, position_source: 'map', position_error_km: 15 },
+      { type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat: 48.4, lon: 36.9 }, position_source: 'map', position_error_km: 15 },
+    ] } }, T);
+  const before = Object.values(state.markers).map((m) => `${m.id}:${m.position.lat.toFixed(1)}`).sort();
+  ({ state } = processIngest(state, { channelId: 'sa', id: 2, replyTo: 1, text: 'Додатково реактивний БпЛА над Запоріжжям!',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat: 47.84, lon: 35.14 }, location_name: 'Запоріжжя' }] } }, T + 60_000));
+  const after = Object.values(state.markers).filter((m) => before.some((b) => b.startsWith(m.id + ':'))).map((m) => `${m.id}:${m.position.lat.toFixed(1)}`).sort();
+  assert.deepEqual(after, before);
+  assert.equal(Object.values(state.markers).length, 3);
+});
+
+test('"X зник" in reply to a two-target post removes only the target with X', () => {
+  const Z = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: Z, text: '1 реактив Богатирівка курс Михайлівка 1 реактив Сонячне',
+    ai: { targets: [
+      { type: 'Реактивний БпЛА', mode: 'course', region: Z, mentioned: 'Богатирівка', target_point: 'Михайлівка', destination_coordinates: { lat: 47.6, lon: 35.3 } },
+      { type: 'Реактивний БпЛА', mode: 'over', region: Z, location_name: 'Сонячне', coordinates: { lat: 47.9, lon: 35.01 } },
+    ] } }, T);
+  const r = processIngest(state, { channelId: 'z', id: 2, replyTo: 1, region: Z, text: 'Богатирівка зник',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'clear', status: 'lost', region: Z, location_name: 'Богатирівка' }] } }, T + 60_000);
+  assert.equal(r.events.filter((e) => e.type === 'marker:delete').length, 1);
+});
+
+test('A course-only target near the Russian border starts at the border', async () => {
+  const { borderStart } = await import('../marker-tracker.mjs');
+  const p = borderStart({ lat: 51.89, lon: 31.59 });
+  assert.ok(p && p.lat > 52.0, 'Городня → старт біля кордону');
+  assert.equal(borderStart({ lat: 50.45, lon: 30.52 }), null);
+});
+
+test('"від Малого на Центр": the unresolved place picks the thread target that went to Малий', () => {
+  const Z = 'Запорізька область';
+  const jet = (p, lat, lon, extra = {}) => ({ type: 'Реактивний БпЛА', mode: 'course', region: Z, target_point: p, destination_coordinates: { lat, lon }, ...extra });
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: Z, text: 'реактив на Космос', ai: { targets: [jet('Космічний', 47.87, 35.10)] } }, T);
+  const a = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'z', id: 2, replyTo: 1, region: Z, text: 'Малий',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'touch', target_id: a, via_reply: true, mentioned: 'Малий' }] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'z', id: 3, region: Z, text: 'реактив на Степне', ai: { targets: [jet('Степне', 47.79, 35.29)] } }, T + 70_000));
+  const r = processIngest(state, { channelId: 'z', id: 4, region: Z, text: '1 реактивний на Комишуваху 1 реактивний від Малого на Центр',
+    ai: { targets: [jet('Комишуваха', 47.68, 35.55), jet('Центр', 47.84, 35.14, { mentioned: 'Малого' })] } }, T + 120_000);
+  assert.equal(r.state.markers[a].destination.label, 'Центр');
+});
+
+test('A fix ahead on the target course, within reach, continues that target', () => {
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: 'Запорізька область', text: 'Реактивний від Покровське на Запорізьку обл',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat: 47.99, lon: 36.23 }, location_name: 'Покровське',
+      target_point: 'Запорізька область', destination_coordinates: { lat: 47.6, lon: 35.8 } }] } }, T);
+  const id = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'z', id: 2, region: 'Запорізька область', text: '1 реактив Комишуваха курс Космос',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', coordinates: { lat: 47.72, lon: 36.07 }, location_name: 'Комишуваха',
+      target_point: 'Космічний', destination_coordinates: { lat: 47.87, lon: 35.10 } }] } }, T + 8 * 60_000));
+  assert.equal(Object.keys(state.markers).length, 1);
+  assert.equal(state.markers[id].destination.label, 'Космічний');
+});

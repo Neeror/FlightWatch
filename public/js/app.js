@@ -944,13 +944,14 @@ function renderTargets(force=false){
 }
 
 const GROUP_MAX_ICONS=8;
-const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,PURSUIT_LEAD_S=25,PURSUIT_MAX_GAP_KM=8;
+const SPEEDUP=42,REAL_MAX_OVERSHOOT_KM=80,PURSUIT_LEAD_S=25,SNAP_GAP_KM=60;
 /* «Нишпорення» по курсу: реальна ціль не летить по лінійці — траєкторія плавно гуляє вбік
    (дві хвилі з різним періодом, фаза своя для кожної цілі), ніс іде за фактичним рухом.
    amp — км убік, per — км шляху на одну хвилю, turn — макс. °/с повороту носа. */
+/* Без штучної змійки: ціль летить лише вперед по носу, поворот — дугою з обмеженою кутовою швидкістю. */
 const FLIGHT_FEEL={
-  uav:{amp:[.9,.3],per:[46,17],turn:22},
-  msl:{amp:[.45,.15],per:[70,25],turn:30},
+  uav:{amp:[0,0],per:[1,1],turn:14},
+  msl:{amp:[0,0],per:[1,1],turn:18},
   kab:{amp:[0,0],per:[1,1],turn:30},
 };
 function flightFeel(tg){ return tg.t.id==='kab'?FLIGHT_FEEL.kab:FLIGHT_FEEL[tg.t.role]||FLIGHT_FEEL.uav; }
@@ -983,7 +984,7 @@ function loop(now){
       const travelled=tg.lost||tg.estimated||tg.still?0:ageH*tg.sp;
       let pt=anchor,course=tg.hd;
       // Ракета/КАБ на точці призначення — це удар: далі не летить; дрон проскакує небагато.
-      const overCap=tg.t.role==='msl'||tg.t.id==='kab'?2:25;
+      const overCap=tg.t.role==='msl'||tg.t.id==='kab'?2:40;
       if(tg.path&&tg.path.length){
         // По шляху від бази: точка призначення, далі наступні міста; після кінця — переліт ≤80 км.
         ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd,overCap));
@@ -1007,23 +1008,25 @@ function loop(now){
         if(Math.abs(step)>Math.abs(delta))step=delta;
         tg.vh=(tg.vh+step+360)%360;
       };
-      if(snapTargetsUntil>now||tg.vh==null){ tg.lo=pt.lon; tg.la=pt.lat; tg.vh=(course+(flying?weaveAngle(tg,sNow):0)+360)%360; tg.turnRate=0; }
-      else if(travelled<=0||gap>PURSUIT_MAX_GAP_KM){
-        // стоїть, втрачена або новий фікс далеко — підтягуємось плавно (~1 с), ніс — за курсом
-        const k=Math.min(1,dt/900);
-        tg.lo+=(pt.lon-tg.lo)*k;
-        tg.la+=(pt.lat-tg.la)*k;
+      if(snapTargetsUntil>now||tg.vh==null||gap>SNAP_GAP_KM){
+        // перший показ або нова точка зовсім в іншому місці — ставимо одразу, носом по курсу
+        tg.lo=pt.lon; tg.la=pt.lat; tg.vh=(course+360)%360; tg.turnRate=0;
+      }else if(!flying&&gap<0.2){
+        // стоїть на місці (немає курсу / втрачена) — не рухається, лише ніс доводимо
         turnTo(course);
       }else{
-        // «Пілот»: летимо за носом, ніс доводимо на точку трохи попереду розрахункового шляху.
-        // Новий курс із каналу чи поворот на наступне місто — плавна дуга, а не злам.
-        const lead=Math.max(1.2,tg.sp/3600*PURSUIT_LEAD_S);
-        // ціль «дивиться» вперед по своїй змійці: точка на осі шляху попереду + зміщення на той момент
-        const aim=destPoint(destPoint(axisPt,course,lead),course+90,weaveKm(tg,sNow+lead/tg.sp*3600000));
+        // «Пілот»: ціль летить ЛИШЕ вперед по носу; ніс доводимо на точку трохи попереду розрахункового
+        // шляху. Нова точка з каналу збоку чи позаду — ціль робить розворот дугою, а не сповзає вбік.
+        const cruise=tg.sp||(tg.t.sp?tg.t.sp[0]:150);
+        const lead=Math.max(1.2,cruise/3600*PURSUIT_LEAD_S);
+        const aim=flying?destPoint(axisPt,course,lead):pt;
         turnTo(bearingTo(cur,aim));
         const along=gap*Math.cos(rad(bearingTo(cur,pt)-tg.vh));
-        const kmPerS=tg.sp/3600*(1+Math.max(-.7,Math.min(1.5,along/lead)));
-        const next=destPoint(cur,tg.vh,kmPerS*dt/1000);
+        // відстала — наздоганяє (до ×5), випередила — пригальмовує; без курсу — долітає до точки й зупиняється
+        let kmPerS=cruise/3600*(flying?1+Math.max(-.7,Math.min(4,along/lead)):Math.min(5,.6+gap/lead));
+        let stepKm=kmPerS*dt/1000;
+        if(!flying)stepKm=Math.min(stepKm,gap);
+        const next=destPoint(cur,tg.vh,stepKm);
         tg.lo=next.lon; tg.la=next.lat;
       }
     }else{

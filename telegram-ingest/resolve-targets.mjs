@@ -47,7 +47,9 @@ export function modeOf(target) {
 function replyPrevious(context, payload) {
   if (payload?.replyTo == null || NEW_TARGET_RE.test(String(payload?.text || '')) || parentIsSummary(payload)) return null;
   const ref = `${payload.channelId ?? ''}:${payload.replyTo}`;
-  return context.find((m) => (m.messages || []).includes(ref)) || null;
+  // З батьківського поста вийшло кілька цілей (карта, зведення) — невідомо, про яку відповідь.
+  const found = context.filter((m) => (m.messages || []).includes(ref));
+  return found.length === 1 ? found[0] : null;
 }
 
 function pickPrevious(context, target) {
@@ -309,7 +311,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     }
     if (!placed) {
       // «Повз <невідоме село> на Вільнянськ» — місце не знайшли, але курс відомий: ціль не губимо.
-      if (cleaned.destination_coordinates) { cleaned.mode = 'course'; delete cleaned.location_name; out.push(cleaned); }
+      if (cleaned.destination_coordinates) { cleaned.mode = 'course'; cleaned.mentioned = name; delete cleaned.location_name; out.push(cleaned); }
       continue;
     }
     cleaned.coordinates = placed;
@@ -322,7 +324,8 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
   // щоб наступне «Вибух» у відповідь на це повідомлення знайшло її.
   for (const row of replyRows) {
     if (row.target_id && !out.some((t) => t.target_id === row.target_id)) {
-      out.push({ type: row.type, mode: 'touch', target_id: row.target_id, via_reply: true, region: row.region, count: row.count });
+      out.push({ type: row.type, mode: 'touch', target_id: row.target_id, via_reply: true, region: row.region, count: row.count,
+        mentioned: row.target_point || row.location_name || null });
     }
   }
   return mergeSiblingCourses(mergeCourseIntoMap(out), payload?.text);
@@ -347,6 +350,9 @@ function listedTogether(text, a, b) {
 
 export function mergeSiblingCourses(rows, text = '') {
   const kept = [];
+  // «1х на Корюківку, 1х на Охрамієвичі», «1 на Козелець 2 в сектор…» — кожна ціль з окремою кількістю: не зливаємо.
+  const counted = (String(text || '').match(/(^|[\s(•▪-])\d+\s?[хx](?=[\s).,]|$)|(^|\s)\d+\s(?=на\s|в\s|над\s|біля\s|реактив|шахед|бпла)/giu) || []).length;
+  if (counted >= 2) return rows;
   for (const row of rows) {
     const free = row.mode === 'course' && !row.coordinates && row.destination_coordinates;
     const host = free && kept.find((k) => k.mode === 'course' && !k.coordinates && k.destination_coordinates

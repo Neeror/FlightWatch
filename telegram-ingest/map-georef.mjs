@@ -115,7 +115,25 @@ export function georeference(refs, size, limits = GEOREF_LIMITS) {
     ok: true,
     ...base,
     /** Точка картинки (0..1) → { lat, lon } */
-    toLatLon: (p) => (validXY(p) ? fromKm(fit.apply(toW(p))) : null),
+    // Карта всієї України — не пласка (конічна проєкція): одна підгонка зсуває північ і південь на десятки км.
+    // Поправка — залишки найближчих підписів, зважені 1/d²: біля підпису точка збігається з ним.
+    toLatLon: (p) => {
+      if (!validXY(p)) return null;
+      const w = toW(p);
+      const z = fit.apply(w);
+      if (pairs.length >= 3) {
+        let sw = 0, de = 0, dn = 0;
+        for (const q of pairs) {
+          const g = fit.apply(q.w);
+          const d2 = (q.w[0] - w[0]) ** 2 + (q.w[1] - w[1]) ** 2;
+          if (d2 < 1e-10) { sw = 1; de = q.z[0] - g[0]; dn = q.z[1] - g[1]; break; }
+          const k = 1 / d2;
+          sw += k; de += k * (q.z[0] - g[0]); dn += k * (q.z[1] - g[1]);
+        }
+        z[0] += de / sw; z[1] += dn / sw;
+      }
+      return fromKm(z);
+    },
     /** Приблизна похибка однієї точки, км (залишок підгонки + похибка ШІ в пікселях). */
     errorKm: Math.max(rmsKm, widthKm * 0.03),
   };

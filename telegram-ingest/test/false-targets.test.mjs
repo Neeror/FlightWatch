@@ -351,3 +351,49 @@ test('"Біляївка/Буялик", "Суми/р-н": one target — course t
   assert.deepEqual(a.route, ['Буялик']);
   assert.equal(expandTextRow(['SH', 1, 'course', null, 'Суми/р-н', null, null, null, null, [], null]).target_point, 'Суми');
 });
+
+test('"1 на Черняхів", "на Брусилів" in a Kyiv channel: the nearby Zhytomyr town (community centre), not the Kyiv village', async () => {
+  const byGazetteer = async (name, t) => findLocation(name, t?.region || null);
+  const kyiv = channelAwareResolver(byGazetteer, 'Київська область');
+  for (const name of ['Черняхів', 'Брусилів']) {
+    const r = await kyiv(name, { region: 'Київська область' }, null);
+    assert.equal(r.entry.region, 'Житомирська область', name);
+  }
+  // а в чернігівському каналі житомирський Брусилів задалеко (217 км) — лишається своє село
+  const ch = await channelAwareResolver(byGazetteer, 'Чернігівська область')('Брусилів', { region: 'Чернігівська область' }, null);
+  assert.equal(ch.entry.region, 'Чернігівська область');
+  // «Чернігівська область» як куди — центр області, а не вулиця в іншому місті
+  const oblast = await channelAwareResolver(byGazetteer, null)('Чернігівська область', {}, null, { asDestination: true });
+  assert.equal(oblast.method, 'oblast');
+});
+
+test('A national post about a target does not shield it from the regional channel summary', () => {
+  const C = 'Чернігівська область';
+  const cj = (dest, lat, lon) => ({ type: 'Реактивний БпЛА', mode: 'course', count: 1, region: C, target_point: dest, destination_coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 1, region: C, text: '📡 **Станом на 22:14:** - 1х на Дроздівку - 1х на Сядрине',
+    ai: { targets: [cj('Дроздівка', 51.9, 31.5), cj('Сядрине', 51.83, 32.44)] } }, T);
+  const gone = Object.values(state.markers).find((m) => m.destination.label === 'Сядрине').id;
+  ({ state } = processIngest(state, { channelId: 'er', id: 5, region: null, coveredRegions: [C], text: 'Чернігівщина: - Корюківка',
+    ai: { targets: [cj('Корюківка', 51.78, 32.27)] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'rc', id: 2, region: C, text: '📡 **Станом на 22:16:** - 1х реактивний на Локнисте',
+    ai: { targets: [cj('Локнисте', 51.6, 31.6)] } }, T + 100_000));
+  assert.equal(live(state).length, 1);
+  assert.ok(!live(state).some((m) => m.id === gone));
+});
+
+test('Volyn → Rivne: "на Цумань" (Lutsk), then "Рівненщина: на Клевань", "на Рівне" — one target, course follows into Rivne oblast', () => {
+  const V = 'Волинська область', R = 'Рівненська область';
+  const j = (region, dest, here, extra = {}) => ({ type: 'Реактивний БпЛА', mode: here ? 'over' : 'course', count: 1, region,
+    ...(here ? { location_name: here.name, coordinates: { lat: here.lat, lon: here.lon } } : {}),
+    target_point: dest.name, destination_coordinates: { lat: dest.lat, lon: dest.lon }, ...extra });
+  const tsuman = P('Цумань', 50.86, 25.88), derazhne = P('Деражне', 50.86, 26.04), klevan = P('Клевань', 50.74, 25.98), rivne = P('Рівне', 50.62, 26.25);
+  let { state } = processIngest(createState(), { channelId: 'er', id: 1, region: null, coveredRegions: [V, R], text: 'Волинь: реактивний з Рівненщини повз Деражне / Цумань',
+    ai: { targets: [j(V, tsuman, derazhne)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'lutsk', id: 7, region: V, text: 'Повертає на Цумань', ai: { targets: [j(V, tsuman)] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'kl', id: 3, region: null, coveredRegions: [V, R], text: 'Рівненщина: Реактивний БпЛА курсом на Клевань з Волині',
+    ai: { targets: [j(R, klevan, null, { from_location: 'Волинська область' })] } }, T + 120_000));
+  ({ state } = processIngest(state, { channelId: 'er', id: 4, region: null, coveredRegions: [V, R], text: '🛵 Реактивний на Рівне',
+    ai: { targets: [j(R, rivne)] } }, T + 150_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].destination.label, 'Рівне');
+});

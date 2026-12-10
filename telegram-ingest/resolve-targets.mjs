@@ -145,6 +145,13 @@ const FAR_KM = 130;
  *  - «на Полтавщину» — центр області (лише як курс, не як позиція);
  *  - регіональний канал: село-тезка з іншої області далі ніж за 130 км від центру області — хибний збіг, відкидаємо.
  */
+/** Пункт — центр своєї громади («Черняхівська селищна громада» для Черняхова). */
+function isCommunityCentre(entry) {
+  const base = String(entry?.base || entry?.name || '').toLowerCase().replace(/\(.*$/u, '').trim();
+  const community = String(entry?.community || '').toLowerCase().trim();
+  return Boolean(base && community && community.startsWith(base.slice(0, Math.max(4, base.length - 1))));
+}
+
 export function channelAwareResolver(resolveName, channelRegion) {
   const centre = channelRegion ? regionCentroid(channelRegion) : null;
   return async function resolve(name, target, near, { asDestination = false } = {}) {
@@ -162,7 +169,7 @@ export function channelAwareResolver(resolveName, channelRegion) {
     }
     if (OBLAST_WORD.test(String(name))) {
       const oblast = canonicalRegion(name);
-      const c = oblast && oblast !== name ? regionCentroid(oblast) : null;
+      const c = oblast ? regionCentroid(oblast) : null;
       if (c && asDestination) return { ok: true, coordinates: { lat: c.lat, lon: c.lon }, matchedName: oblast, method: 'oblast' };
       if (c) return { ok: false, reason: 'oblast-not-a-point', name };
     }
@@ -181,6 +188,17 @@ export function channelAwareResolver(resolveName, channelRegion) {
         // однойменне місце в іншій області — спершу район/мікрорайон міста каналу («Соцмісто», «Півколо»)
         for (const r of regions) { const hit = findLandmark(name, r); if (hit) return hit; }
         return { ok: false, reason: 'far-from-channel', name, variants: [found.entry].filter(Boolean) };
+      }
+    }
+    // «1 на Черняхів» у київському каналі: на Київщині — лише село Кагарлицької громади, а поруч, на Житомирщині, —
+    // смт, центр Черняхівської громади. Канали пишуть так про відомий пункт — беремо центр громади.
+    if (!found?.ok || (found.entry && found.method !== 'regional-verified' && found.method !== 'landmark' && !isCommunityCentre(found.entry))) {
+      const all = findLocation(name, null);
+      const centres = (all?.variants || (all?.ok && all.entry ? [all.entry] : [])).filter((v) => v.region !== found?.entry?.region && isCommunityCentre(v)
+        && (!centre || distanceKm({ lat: v.coords[0], lon: v.coords[1] }, centre) <= 150));
+      if (centres.length === 1) {
+        const v = centres[0];
+        return { ok: true, entry: v, coordinates: { lat: v.coords[0], lon: v.coords[1] }, matchedName: name, method: 'community-centre' };
       }
     }
     if (!found?.ok) {

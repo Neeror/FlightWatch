@@ -113,12 +113,13 @@ for (const { p, at } of items) {
     }
   }
   const live = serializeMarkers(state, at);
-  if (args.includes('--count-check') && /Наразі в області/i.test(String(p.text || '')) && p.region) {
+  if (args.includes('--count-check') && /наразі в області|станом на \d|загальна по (реактив|шахед|бпла|ціл)/iu.test(String(p.text || '')) && p.region) {
     // «Наразі в області: 1 … 2 …» — канал рахує всі цілі області; порівнюємо з нашими
-    const body = String(p.text).replace(/\*\*/g, '');
+    const body = String(p.text).replace(/\*\*/g, '').replace(/загальна по \S+\s*/iu, '');
     const nums = [...body.matchAll(/(?:^|[\s▪️•:])(\d+)\s*(?:х\s*)?(?:реактивн|ударн|шахед|бпла|молні)/giu)].map((x) => Number(x[1]));
-    const said = body.split(/‼️|⚠️|❗️|▪️|\n/u).map((seg) => { const n = seg.match(/(\d+)\s*(?:х\s*)?(?:реактивн|ударн|шахед|бпла|молні)/iu); return n ? Number(n[1]) : (/реактивн|ударн|шахед|молні/iu.test(seg) ? 1 : 0); }).reduce((a2, b2) => a2 + b2, 0);
-    const ours = live.filter((m) => String(m.region || '') === p.region && ['jet', 'uav', 'other'].includes(m.kind)).reduce((a2, m) => a2 + (m.count || 1), 0);
+    const said = body.split(/‼️|⚠️|❗️|▪️|\n|\s-\s|(?=\s1\s(?:від|на|реактив))/u).filter((seg) => !/брянщ|курщ|бєлгород|росі/iu.test(seg)).map((seg) => { const n = seg.match(/(\d+)\s*(?:х\s*)?(?:реактивн|ударн|шахед|бпла|молні)/iu); if (n) return Number(n[1]); const lead = /наразі в області/iu.test(body) ? null : seg.match(/^\s*(\d+)\s+(?:від|на|курс)/iu); return lead ? Number(lead[1]) : (/реактивн|ударн|шахед|молні/iu.test(seg) ? 1 : 0); }).reduce((a2, b2) => a2 + b2, 0);
+    const ours = live.filter((m) => String(m.region || '') === p.region && ['jet', 'uav', 'other'].includes(m.kind)
+      && !(/област/i.test(String(m.targetPoint || '')) && !String(m.targetPoint).includes(p.region))).reduce((a2, m) => a2 + (m.count || 1), 0);
     console.log(`CHK ${fmt(at)} said=${said} ours=${ours} «${short(body, 110)}»`);
   }
   timeline.push({ at, live: live.length });

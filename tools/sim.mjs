@@ -34,7 +34,7 @@ const trace = args.includes('--trace');
 const { resolveTargets } = await import('../telegram-ingest/resolve-targets.mjs');
 const { resolveTargetSmart } = await import('../telegram-ingest/geo-search.mjs');
 const { regionCentroid } = await import('../telegram-ingest/gazetteer.mjs');
-const { createState, processIngest, processAlarm, serializeContext, serializeMarkers } = await import('../telegram-ingest/marker-tracker.mjs');
+const { createState, processIngest, processAlarm, serializeContext, serializeMarkers, NEW_TARGET_RE } = await import('../telegram-ingest/marker-tracker.mjs');
 
 async function resolveName(name, target, near) {
   if (!name) return { ok: false, reason: 'empty-name', name };
@@ -113,6 +113,14 @@ for (const { p, at } of items) {
     }
   }
   const live = serializeMarkers(state, at);
+  if (args.includes('--count-check') && /Наразі в області/i.test(String(p.text || '')) && p.region) {
+    // «Наразі в області: 1 … 2 …» — канал рахує всі цілі області; порівнюємо з нашими
+    const body = String(p.text).replace(/\*\*/g, '');
+    const nums = [...body.matchAll(/(?:^|[\s▪️•:])(\d+)\s*(?:х\s*)?(?:реактивн|ударн|шахед|бпла|молні)/giu)].map((x) => Number(x[1]));
+    const said = body.split(/‼️|⚠️|❗️|▪️|\n/u).map((seg) => { const n = seg.match(/(\d+)\s*(?:х\s*)?(?:реактивн|ударн|шахед|бпла|молні)/iu); return n ? Number(n[1]) : (/реактивн|ударн|шахед|молні/iu.test(seg) ? 1 : 0); }).reduce((a2, b2) => a2 + b2, 0);
+    const ours = live.filter((m) => String(m.region || '') === p.region && ['jet', 'uav', 'other'].includes(m.kind)).reduce((a2, m) => a2 + (m.count || 1), 0);
+    console.log(`CHK ${fmt(at)} said=${said} ours=${ours} «${short(body, 110)}»`);
+  }
   timeline.push({ at, live: live.length });
   // для щойно створених: найближча інша жива ціль того ж виду (можливий дубль)
   const km = (p1, p2) => 111 * Math.hypot(p1.lat - p2.lat, (p1.lon - p2.lon) * Math.cos(p1.lat * Math.PI / 180));
@@ -132,6 +140,21 @@ for (const { p, at } of items) {
       if (!best || d < best.d) best = { id: o.id, d: Math.round(d), chat: born.get(o.id)?.chat };
     }
     b.nearest = best;
+    // Імовірний дубль: та сама ціль двічі — інше повідомлення, той самий вид, курс/місце збігаються, і канал не казав «+1/новий/інший».
+    const explicitNew = NEW_TARGET_RE.test(String(p.text || '')) || (result.logs || []).some((l) => l.startsWith('split ') && l.endsWith(` ${me.id}`));
+    const dest = me.destination;
+    for (const o of live) {
+      if (o.id === me.id || o.kind !== me.kind || explicitNew) continue;
+      const ob = born.get(o.id);
+      if (ob && ob.chat === p.chatRef && ob.msg === p.id) continue;
+      // той самий пост оновив і її: канал перелічив обидві окремо
+      if ((o.messages || []).includes(`${p.channelId}:${p.id}`)) continue;
+      const q = o.position, od = o.destination;
+      const pairs = [[pt, q], [dest, od], [dest, q], [pt, od]].filter(([x, y]) => x && y).map(([x, y]) => km(x, y));
+      const sameDest = dest && od ? km(dest, od) <= 20 : false;
+      const close = q && pt ? km(pt, q) <= 25 : false;
+      if ((sameDest && (!q || !pt || km(pt, q) <= 80)) || (close && (!dest || !od || km(dest, od) <= 40))) { b.dup = { id: o.id, d: Math.round(Math.min(...pairs)), chat: ob?.chat }; break; }
+    }
   }
 }
 
@@ -140,7 +163,7 @@ if (!quiet) {
   console.log(`Повідомлень із ціллю/без: ${items.length}; створено цілей: ${markers.length}`);
   for (const m of markers) {
     const life = m.end ? Math.round((m.end - m.at) / 60000) + 'хв' : 'жива';
-    console.log(`${m.id.padEnd(6)} ${fmt(m.at)} ${short(m.type, 26).padEnd(26)} ×${m.maxCount} upd=${String(m.updates).padEnd(2)} ${life.padEnd(5)} ${m.approx ? 'APPROX ' : ''}[${m.chat}/${m.msg}] «${m.text}» → ${m.place}${m.sources.size > 1 ? '  джерела: ' + [...m.sources].join(',') : ''}${m.nearest && m.nearest.d < 40 ? `  ⚠ поруч ${m.nearest.id} ${m.nearest.d}км (${m.nearest.chat})` : ''}`);
+    console.log(`${m.id.padEnd(6)} ${fmt(m.at)} ${short(m.type, 26).padEnd(26)} ×${m.maxCount} upd=${String(m.updates).padEnd(2)} ${life.padEnd(5)} ${m.approx ? 'APPROX ' : ''}[${m.chat}/${m.msg}] «${m.text}» → ${m.place}${m.sources.size > 1 ? '  джерела: ' + [...m.sources].join(',') : ''}${m.nearest && m.nearest.d < 40 ? `  ⚠ поруч ${m.nearest.id} ${m.nearest.d}км (${m.nearest.chat})` : ''}${m.dup ? `  ‼ ДУБЛЬ ${m.dup.id} (${m.dup.chat})` : ''}`);
   }
   // по 10 хв: скільки цілей на мапі (максимум)
   const buckets = new Map();

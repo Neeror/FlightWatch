@@ -229,3 +229,45 @@ test('A target lost and later revived by a course starts where it was lost, not 
   const later = positionAt(state.markers[id], T + 10 * 60_000);
   assert.ok(Math.abs(later.lat - lostAt.lat) < 1e-6 && Math.abs(later.lon - lostAt.lon) < 1e-6, 'зникла ціль не летить далі');
 });
+
+test('A regional "Наразі в області" summary removes drones of that oblast it does not list', () => {
+  const K = 'Харківська область';
+  const jet = (p, lat, lon) => ({ type: 'Реактивний БпЛА', mode: 'course', region: K, target_point: p, destination_coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'k', id: 1, region: K, text: '1 на Ізюм', ai: { targets: [jet('Ізюм', 49.21, 37.26)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'k', id: 2, region: K, text: '+1 на Богодухів', ai: { targets: [jet('Богодухів', 50.16, 35.52)] } }, T + 60_000));
+  const r = processIngest(state, { channelId: 'k', id: 3, region: K, text: 'Наразі в області: 1 Реактивний БПЛА на Ізюм',
+    ai: { targets: [jet('Ізюм', 49.21, 37.26)] } }, T + 5 * 60_000);
+  assert.equal(Object.values(r.state.markers).filter((m) => m.status !== 'deleted').length, 1);
+});
+
+test('An edited post updates the targets it created instead of adding them again', () => {
+  const Z = 'Запорізька область';
+  const jet = (p, lat, lon) => ({ type: 'Реактивний БпЛА', mode: 'course', region: Z, target_point: p, destination_coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'z', id: 7, region: Z, text: '1 на Запоріжжя 1 на Тернувате',
+    ai: { targets: [jet('Запоріжжя', 47.84, 35.14), jet('Тернувате', 47.83, 36.10)] } }, T);
+  const r = processIngest(state, { channelId: 'z', id: 7, region: Z, isEdit: true, editedMessageId: 7, text: '1 на Запоріжжя 1 на Тернувате 1 на Софіївку',
+    ai: { targets: [jet('Запоріжжя', 47.84, 35.14), jet('Тернувате', 47.83, 36.10), jet('Софіївка', 47.92, 34.97)] } }, T + 30_000);
+  assert.equal(Object.keys(r.state.markers).length, 3);
+});
+
+test('"Далі в район X. Новий над брянською." continues the replied target', () => {
+  const C = 'Чернігівська область';
+  const jet = (p, lat, lon) => ({ type: 'Реактивний БпЛА', mode: 'course', region: C, target_point: p, destination_coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'c', id: 1, region: C, text: 'На Куликівку', ai: { targets: [jet('Куликівка', 51.37, 31.65)] } }, T);
+  const id = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'c', id: 2, replyTo: 1, region: C, text: 'Далі в район Ніжина. Новий над брянською.',
+    ai: { targets: [jet('Ніжин', 51.05, 31.89)] } }, T + 120_000));
+  assert.equal(Object.keys(state.markers).length, 1);
+  assert.equal(state.markers[id].destination.label, 'Ніжин');
+});
+
+test('A regional row about one of a national "3х" group splits it off; the rest keep flying', () => {
+  const C = 'Чернігівська область';
+  let { state } = processIngest(createState(), { channelId: 'n', id: 1, text: 'Чернігівщина: 3х Реактивні БпЛА курсом на Городню', coveredRegions: [C],
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'course', count: 3, region: C, target_point: 'Городня', destination_coordinates: { lat: 51.89, lon: 31.59 } }] } }, T);
+  const r = processIngest(state, { channelId: 'c', id: 5, region: C, text: '1 на Березну з півночі',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'course', count: 1, region: C, course_deg: 180, target_point: 'Березна', destination_coordinates: { lat: 51.57, lon: 31.79 } }] } }, T + 5 * 60_000);
+  const live = Object.values(r.state.markers).filter((m) => m.status !== 'deleted');
+  assert.equal(live.reduce((a, m) => a + (m.count || 1), 0), 3);
+  assert.equal(live.length, 2);
+});

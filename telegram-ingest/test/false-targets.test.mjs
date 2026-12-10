@@ -112,3 +112,36 @@ test('«Дорозвідка» on a target hides it but keeps it recallable', ()
     ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'clear', status: 'lost', target_id: id }] } }, T + 60_000));
   assert.equal(state.markers[id].deletedReason, 'timeout');
 });
+
+const jetAt = (place, lat, lon, extra = {}) => ({ type: 'Реактивний БпЛА', mode: 'course', target_point: place, destination_coordinates: { lat, lon }, region: 'Чернігівська область', ...extra });
+
+test('A place-less "Вибух" replying to an untracked message cancels nothing', () => {
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: 'Запорізька область', text: 'Реактив на Степне',
+    ai: { targets: [{ ...jetAt('Степне', 47.79, 35.29), region: 'Запорізька область' }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'z', id: 2, region: 'Запорізька область', text: 'Реактив на Космос',
+    ai: { targets: [{ ...jetAt('Космічний', 47.87, 35.10), region: 'Запорізька область' }] } }, T + 30_000));
+  const r = processIngest(state, { channelId: 'z', id: 3, replyTo: 99, region: 'Запорізька область', text: 'Вибух',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'clear', status: 'hit', region: 'Запорізька область' }] } }, T + 60_000);
+  assert.equal(r.events.filter((e) => e.type === 'marker:delete').length, 0);
+});
+
+test('A top-level "Реактивний далі на X" is a new target, not the reply-thread one', () => {
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 1, region: 'Чернігівська область', text: 'Реактивний на Сахнівку',
+    ai: { targets: [jetAt('Сахнівка', 52.0, 32.3)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'rc', id: 2, replyTo: 1, region: 'Чернігівська область', text: 'Далі на Заріччя',
+    ai: { targets: [jetAt('Заріччя', 52.05, 32.25)] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'rc', id: 3, region: 'Чернігівська область', text: 'Реактивний далі на Тихоновичі',
+    ai: { targets: [jetAt('Тихоновичі', 52.02, 32.2)] } }, T + 120_000));
+  assert.equal(Object.values(state.markers).filter((m) => !m.deletedAt).length, 2);
+});
+
+test('An unresolved reply keeps the thread: the next "Вибух" finds the target', () => {
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: 'Запорізька область', text: 'Реактив на Космос',
+    ai: { targets: [{ ...jetAt('Космічний', 47.87, 35.10), region: 'Запорізька область' }] } }, T);
+  const id = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'z', id: 2, replyTo: 1, region: 'Запорізька область', text: 'На Малий',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'touch', target_id: id, via_reply: true }] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'z', id: 3, replyTo: 2, region: 'Запорізька область', text: 'Вибух',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'clear', status: 'hit', region: 'Запорізька область' }] } }, T + 90_000));
+  assert.equal(state.markers[id].deletedReason, 'cancelled');
+});

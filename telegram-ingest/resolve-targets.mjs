@@ -190,6 +190,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
   const near = context[0]?.position || null;
   const maps = georefs || buildGeorefs(analysis, { region: canonicalRegion(payload.region) });
   const out = [];
+  const replyRows = [];
 
   for (const target of analysis?.targets || []) {
     const replied = !target.target_id && target.mode !== 'clear' ? replyPrevious(context, payload) : null;
@@ -198,7 +199,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     // «Тернопільщина:», «Рівне:» → офіційна назва області: і для пошуку, і для зіставлення серій.
     const region = canonicalRegion(target.region || payload.region || previous?.region) || null;
     const cleaned = { ...target, mode, region, target_id: target.target_id || previous?.id || null };
-    if (replied && previous === replied) cleaned.via_reply = true;
+    if (replied && previous === replied) { cleaned.via_reply = true; replyRows.push(cleaned); }
     delete cleaned.coordinates;
     delete cleaned.destination_coordinates;
     delete cleaned.route_coordinates;
@@ -316,6 +317,13 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
       setMapCourse(cleaned, Math.round(bearingDeg(mapPos || placed, mapHead)) % 360, iconOnly);
     }
     out.push(cleaned);
+  }
+  // Відповідь у гілці, де місце не знайшли («На Малий»): ціль та сама — лише позначаємо, що гілка триває,
+  // щоб наступне «Вибух» у відповідь на це повідомлення знайшло її.
+  for (const row of replyRows) {
+    if (row.target_id && !out.some((t) => t.target_id === row.target_id)) {
+      out.push({ type: row.type, mode: 'touch', target_id: row.target_id, via_reply: true, region: row.region, count: row.count });
+    }
   }
   return mergeSiblingCourses(mergeCourseIntoMap(out), payload?.text);
 }

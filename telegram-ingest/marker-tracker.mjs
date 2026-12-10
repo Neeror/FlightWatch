@@ -183,13 +183,29 @@ const isDeleted = (m) => m?.status === 'deleted';
  */
 const isRegionalSource = (payload) => Boolean(payload?.region);
 const regionalFresh = (marker, at) => Boolean(marker?.regionalAt && at - marker.regionalAt < TRACKER_CONFIG.regionalLeadMs);
-function markSource(marker, payload, at) { if (isRegionalSource(payload)) marker.regionalAt = Math.max(marker.regionalAt || 0, at); }
+function isTopLevelTyped(payload) {
+  const text = String(payload?.text || '').toLowerCase();
+  // Лише пост про одну ціль («Реактивний далі на Х»); зведення «2 в районі Ріпок, 1 біля Славутича» — стан уже відомих цілей.
+  return payload?.replyTo == null && TYPE_WORD_RE.test(text) && !/(^|\s)\d+\s?[хx]?\s/u.test(text)
+    && (Array.isArray(payload?.ai?.targets) ? payload.ai.targets.length : 1) <= 1 && !summaryText(text);
+}
+function threadLed(marker, channel, at) {
+  return Boolean(marker.replyAt && at - marker.replyAt <= 5 * 60_000 && String(marker.channelId ?? '') === channel);
+}
+function markSource(marker, payload, at) {
+  if (isRegionalSource(payload)) marker.regionalAt = Math.max(marker.regionalAt || 0, at);
+  // ціль веде гілка відповідей цього каналу
+  if (payload?.replyTo != null) marker.replyAt = Math.max(marker.replyAt || 0, at);
+}
 
 // «+1», «новий», «ще два», «другий», «інший» — у відповіді з'явилась ІНША ціль, не продовження.
 /** Батьківський пост — зведення кількох цілей: відповідь на нього не вказує, яку саме ціль продовжує. */
-export function parentIsSummary(payload) {
-  const text = String(payload?.parentText || '');
-  return (text.match(/\d\s?[хx](?=[\s.,]|$)|реактив|шахед|бпла|мопед/giu) || []).length >= 2;
+export function parentIsSummary(payload) { return summaryText(payload?.parentText); }
+function summaryText(raw) {
+  const text = String(raw || '').toLowerCase()
+    .replace(/\d+\s?[хx](?=[\s.,]|$)\s*/gu, '#')                       // «2х реактивні» → одна ціль
+    .replace(/(реактивн\S*|ударн\S*|розвідувальн\S*)\s+бпла/gu, '$1');     // «Реактивний БпЛА» → одна ціль
+  return (text.match(/#|реактив|шахед|бпла|мопед|молні|fpv|фпв/gu) || []).length >= 2;
 }
 export const NEW_TARGET_RE = /(^|[\s(])\+\s?\d|(^|\s)нов(ий|а|і|их)(?=\s|$|[.,!])|(^|\s)ще\s+(\d|од|дв|тр|пар)|(^|\s)друг(ий|а|і)(?=\s|$|[.,!])|(^|\s)інш(ий|а|і)(?=\s|$|[.,!])|(^|\s)трет(ій|я)(?=\s|$|[.,!])/iu;
 // Слово-тип у тексті: відповідь «КАБ на Х» під постом про шахед — окрема ціль.
@@ -263,9 +279,11 @@ function candidateId(payload, target) {
   return value == null ? null : String(value);
 }
 
-function mergeCandidate(state, target, position, at = Date.now(), claimed = new Set()) {
+function mergeCandidate(state, target, position, at = Date.now(), claimed = new Set(), payload = null) {
   const kind = kindOf(target);
   if (!position) return null;
+  const channel = String(payload?.channelId ?? '');
+  const topLevelTyped = payload && isTopLevelTyped(payload);
   // Точка з карти всієї України гуляє на 20–60 км між знімками — радіус злиття ширший.
   const errKm = target?.position_source === 'map' ? Number(target.position_error_km) || 0 : 0;
   const radius = Math.min(80, Math.max(TRACKER_CONFIG.mergeRadiusKm, 2.5 * errKm));
@@ -274,6 +292,8 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
   for (const m of recallableMarkers(state)) {
     // ціль, уже взята цим повідомленням, — інша іконка тієї ж карти, не зливаємо
     if (!kindFits(m.kind, kind) || m.estimated || claimed.has(m.id)) continue;
+    // Канал веде цю ціль гілкою відповідей, а тут окремий пост з типом цілі — інша ціль.
+    if (topLevelTyped && threadLed(m, channel, at)) continue;
     const here = positionAt(m, at) || m.position;
     const km = Math.min(haversineKm(here, position), haversineKm(m.position, position));
     // Точна позиція щойно (текст): далі, ніж ціль могла пролетіти за цей час, — це інша ціль.
@@ -384,9 +404,13 @@ function courseSuccessor(state, payload, target, destination, at, claimed) {
   const kind = kindOf(target);
   const channel = String(payload.channelId ?? '');
   const region = String(target.region || payload.region || '').toLowerCase().trim();
+  // Окреме (не відповідь) повідомлення з типом цілі в каналі, що веде цілі гілками:
+  // «Реактивний далі на Х» — це інша ціль, ніж та, що зараз у гілці.
+  const topLevelTyped = isTopLevelTyped(payload);
   let best = null, bestKm = Infinity;
   for (const m of recallableMarkers(state)) {
     if (claimed.has(m.id) || !kindFits(m.kind, kind) || !m.destination) continue;
+    if (topLevelTyped && threadLed(m, channel, at)) continue;
     // канал вів цю ціль (навіть якщо останнім її оновив інший канал)
     if (String(m.channelId ?? '') !== channel && !(m.messages || []).some((r) => r.startsWith(`${channel}:`))) continue;
     if (at - m.lastSeenAt > TRACKER_CONFIG.chainWindowMs || at < m.lastSeenAt - 60_000) continue;
@@ -613,6 +637,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
       if (byId) logs.push(`reply chain → ${byId.id}`);
     }
     const rawMode = String(target.mode || '').toLowerCase();
+    if (rawMode === 'touch') {
+      if (byId && !isDeleted(byId)) { noteMessage(byId, payload); byId.lastSeenAt = Math.max(byId.lastSeenAt || 0, at); logs.push(`thread continues ${byId.id}`); }
+      continue;
+    }
     const explicitPosition = normalizePosition(target.coordinates || target.position);
     const destination = normalizePosition(target.destination_coordinates || target.destination || target.target_point_coordinates);
     const explicitSpeed = target.speed_kmh ?? target.speedKmh;
@@ -623,10 +651,13 @@ export function processIngest(inputState, payload, now = Date.now()) {
       if (byId && !isDeleted(byId)) ids.add(byId.id);
       // «Впав💥» у відповідь на повідомлення — гасимо ціль, створену тим повідомленням.
       if (!ids.size) for (const marker of markersForReply(state, payload)) ids.add(marker.id);
-      if (!ids.size) {
-        for (const marker of liveMarkers(state)) {
-          if (cancellationMatches(marker, target, payload)) ids.add(marker.id);
-        }
+      if (!ids.size && !(payload?.replyTo != null && !targetText(target))) {
+        // Відповідь без місця на повідомлення, якого ми не відстежуємо, — невідомо, про яку ціль: нічого не гасимо.
+        const matched = liveMarkers(state).filter((marker) => cancellationMatches(marker, target, payload));
+        // Без місця — це «чисто» по області: гасимо лише якщо ціль одна, інакше незрозуміло, яку збили.
+        if (targetText(target) || matched.length === 1 || /^(clear|lost)$/i.test(String(target?.status || '')) && /чисто|відбій/i.test(String(payload?.text || ''))) {
+          for (const marker of matched) ids.add(marker.id);
+        } else if (matched.length) logs.push(`cancellation ambiguous: ${matched.length} targets in region`);
       }
       const downStatus = /^(down|hit|explosion)$|впав|збит|знищ|вибух|мінус/i.test(String(target?.status || ''));
       if (!ids.size && downStatus && !targetText(target) && !(target?.region || payload?.region)) {
@@ -668,10 +699,12 @@ export function processIngest(inputState, payload, now = Date.now()) {
       else if (km > limit) { logs.push(`id jump ${byId.id} ${Math.round(km)} km — new target`); byId = null; }
     }
 
-    let marker = byId || (position ? mergeCandidate(state, target, position, at, claimed) : null);
+    let marker = byId || (position ? mergeCandidate(state, target, position, at, claimed, payload) : null);
 
     if (mode === 'course' && !position) {
       if (!marker && destination) marker = sameCourseMarker(state, target, destination, at, claimed);
+      // окремий пост з типом цілі в каналі, що веде цю ціль гілкою, — інша ціль
+      if (marker && marker !== byId && isTopLevelTyped(payload) && threadLed(marker, String(payload.channelId ?? ''), at)) marker = null;
       // Той самий канал і інше (хоч і близьке) місто — це наступна ланка серії, не повтор.
       let chained = Boolean(marker && marker !== byId && marker.destination
         && String(marker.channelId ?? '') === String(payload.channelId ?? '')

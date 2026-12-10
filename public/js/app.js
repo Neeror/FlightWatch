@@ -72,6 +72,7 @@ const TYPES=[
   {id:'fpv',cat:'БПЛА',n:'FPV дрон',f:'FPV.svg',c:'#2c3134',role:'uav',sp:[80,130],alt:[80,400],nose:45},
   {id:'x101',cat:'РАКЕТИ',n:'Крилата ракета',f:'x-101.svg',c:'#00c9cc',role:'msl',sp:[720,890],alt:[50,300],nose:0},
   {id:'kalibr',cat:'РАКЕТИ',n:'Калібр',f:'Kalibr.svg',c:'#ff3d7f',role:'msl',sp:[750,900],alt:[50,200],nose:45},
+  {id:'iskk',cat:'РАКЕТИ',n:'Іскандер-К',f:'Iskander-K.svg',c:'#2bb39a',role:'msl',sp:[750,900],alt:[50,300],nose:45},
   {id:'band',cat:'РАКЕТИ',n:'Ракета «Бандероль»',f:'Banderolsayt.svg',c:'#e02020',role:'msl',sp:[520,620],alt:[100,500],nose:45},
   {id:'ball',cat:'РАКЕТИ',n:'Балістика',f:'Iskander.svg',c:'#6b6b3a',role:'msl',sp:[2400,3800],alt:[9000,45000],nose:45},
   {id:'kab',cat:'ІНШЕ',n:'КАБ',f:'KAB.svg',c:'#5d6b48',role:'kab',sp:[600,800],alt:[1500,6000],nose:135},
@@ -149,6 +150,7 @@ window.__fw={view,S,markerState,get targets(){return targets},get size(){return 
   select(id){selectedTarget=targets.find(t=>t.real&&t.markerId===id)||null;summaryDirty=true;renderTargets(true);return selectedTarget?.markerId||null;}};
 function markerType(type){
   const s=String(type||'').toLowerCase();
+  if(/(іскандер|искандер|iskander)[-\s]?[кk](?![а-яіїєa-z])/.test(s)) return TYPES.find(t=>t.id==='iskk')||TYPES[0];
   if(/баліст|баллист|іскандер|кинжал|кінжал|циркон|кн-?2[34]/.test(s)) return TYPES.find(t=>t.id==='ball')||TYPES[0];
   if(/бандерол|banderol/.test(s)) return TYPES.find(t=>t.id==='band')||TYPES[0];
   if(/калібр|калибр|kalibr/.test(s)) return TYPES.find(t=>t.id==='kalibr')||TYPES[0];

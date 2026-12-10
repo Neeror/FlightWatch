@@ -85,7 +85,10 @@ if (cmd === 'new') {
   for (const label of labels) {
     const p = msgs.get(label.ref);
     if (!p) { console.log(`✗ ${label.ref}: немає в логу`); continue; }
-    const analysis = expandResponse({ info: !label.t?.length, s: label.s || '', t: label.t || [], maps: [] });
+    const analysis = expandResponse({ info: !label.t?.length && !label.maps?.length, s: label.s || '', t: label.t || [], maps: label.maps || [] });
+    // Карта: розмітка в тому ж форматі, що в DeepSeek (refs + m), картинки з логу каналу.
+    const files = (p.media || []).filter((m) => m?.path).map((m) => path.resolve(root, 'telegram-ingest', m.path));
+    Object.defineProperty(analysis, 'imageFiles', { value: files, enumerable: false });
     // свіжий час: щоб ціль була жива на мапі, навіть якщо розбір трохи запізнився
     const payload = { ...p, date: Math.max(Number(p.date) || 0, Math.floor(Date.now() / 1000) - 60), media: [] };
     const ctx = await context(String(p.channelId));

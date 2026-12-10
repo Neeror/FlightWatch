@@ -29,6 +29,7 @@ const to = flag('--to') ? Date.parse(flag('--to') + (flag('--to').endsWith('Z') 
 const jsonOut = flag('--json');
 const quiet = args.includes('--quiet');
 const keepIds = args.includes('--keep-ids');
+const trace = args.includes('--trace');
 
 const { resolveTargets } = await import('../telegram-ingest/resolve-targets.mjs');
 const { resolveTargetSmart } = await import('../telegram-ingest/geo-search.mjs');
@@ -96,6 +97,11 @@ for (const { p, at } of items) {
   if (!resolved.length) continue;
   const result = processIngest(state, { ...p, ai: { ...p.ai, targets: resolved } }, at);
   state = result.state;
+  if (trace) {
+    console.log(`${fmt(at)} ${p.chatRef}/${p.id}${p.replyTo ? ' ↩' + p.replyTo : ''} «${short(p.text, 80)}»`);
+    for (const l of result.logs || []) console.log(`     · ${l}`);
+    for (const ev of result.events) { const m = ev.marker; console.log(`     ${ev.type} ${m?.id || ev.id}${m ? ` ${m.type}×${m.count || 1} @${m.position ? m.position.lat.toFixed(2) + ',' + m.position.lon.toFixed(2) : '—'} ${m.location || ''}→${m.targetPoint || ''}` : ' ' + (ev.reason || '')}`); }
+  }
   for (const ev of result.events) {
     const id = ev.marker?.id || ev.id;
     if (ev.type === 'marker:create') {

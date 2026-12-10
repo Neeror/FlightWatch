@@ -154,10 +154,11 @@ export function channelAwareResolver(resolveName, channelRegion) {
       const c = findLandmark('Центр', r)?.coordinates;
       return !near || !c || distanceKm(near, c) <= 80;
     };
+    let farLandmark = null;
     for (const r of regions) {
-      if (!nearCity(r)) continue;
       const hit = findLandmark(name, r);
-      if (hit) return hit;
+      if (hit && nearCity(r)) return hit;
+      if (hit && !farLandmark) farLandmark = hit;
     }
     if (OBLAST_WORD.test(String(name))) {
       const oblast = canonicalRegion(name);
@@ -170,10 +171,15 @@ export function channelAwareResolver(resolveName, channelRegion) {
       return { ok: false, reason: 'abroad', name };
     }
     const found = await resolveName(name, target, near);
+    // Ціль-«якір» далеко від міста, але назва — і район міста, і село: беремо ближче до якоря.
+    // Якір буває хибним (сусідня область, попередня помилка) — тож лише порівняння, не заборона.
+    if (farLandmark && (!found?.ok || distanceKm(near, farLandmark.coordinates) <= distanceKm(near, found.coordinates) + 15)) return farLandmark;
     if (found?.ok && centre && found.method !== 'major-city' && found.method !== 'landmark') {
       const entryRegion = found.entry?.region || null;
       const inScope = entryRegion && regions.includes(canonicalRegion(entryRegion));
       if (!inScope && distanceKm(found.coordinates, centre) > FAR_KM) {
+        // однойменне місце в іншій області — спершу район/мікрорайон міста каналу («Соцмісто», «Півколо»)
+        for (const r of regions) { const hit = findLandmark(name, r); if (hit) return hit; }
         return { ok: false, reason: 'far-from-channel', name, variants: [found.entry].filter(Boolean) };
       }
     }
@@ -201,6 +207,8 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     // «Тернопільщина:», «Рівне:» → офіційна назва області: і для пошуку, і для зіставлення серій.
     const region = canonicalRegion(target.region || payload.region || previous?.region) || null;
     const cleaned = { ...target, mode, region, target_id: target.target_id || previous?.id || null };
+    // назви як їх написав канал («Піски», «Полуторка») — щоб відповідь «Від Пісків…» знайшла саме цю ціль
+    cleaned.said_names = [target.target_point || target.targetPoint, target.location_name, target.from_location, ...(Array.isArray(target.route) ? target.route : [])].filter(Boolean).map(String);
     if (replied && previous === replied) { cleaned.via_reply = true; replyRows.push(cleaned); }
     delete cleaned.coordinates;
     delete cleaned.destination_coordinates;

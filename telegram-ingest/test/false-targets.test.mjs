@@ -271,3 +271,83 @@ test('A regional row about one of a national "3х" group splits it off; the rest
   assert.equal(live.reduce((a, m) => a + (m.count || 1), 0), 3);
   assert.equal(live.length, 2);
 });
+
+const ZR = 'Запорізька область';
+const zjet = (mode, at, dest, extra = {}) => ({ type: 'Реактивний БпЛА', mode, region: ZR,
+  ...(at ? { location_name: at.name, coordinates: { lat: at.lat, lon: at.lon } } : {}),
+  ...(dest ? { target_point: dest.name, destination_coordinates: { lat: dest.lat, lon: dest.lon } } : {}), ...extra });
+const P = (name, lat, lon) => ({ name, lat, lon });
+
+test('Replies to a multi-target post go to the target the reply names («Від Полуторки…»)', () => {
+  const kos = P('Космос', 47.7822, 35.2223), pis = P('Піски', 47.779, 35.1845), kush = P('Кушугум', 47.72, 35.21);
+  const pol = P('Полуторка', 47.74, 35.20), hry = P('Григорівка', 47.69, 35.35), bal = P('Балабине', 47.74, 35.22);
+  let { state } = processIngest(createState(), { channelId: 'z', id: 10, region: ZR, text: 'Загальна по реактивним 1 від космосу на піски 1 від кушугума на Полуторку 1 від григорівки на балабине',
+    ai: { targets: [zjet('over', kos, pis), zjet('over', kush, pol), zjet('over', hry, bal)] } }, T);
+  const byDest = (name) => Object.values(state.markers).find((m) => m.mentions?.includes(name)).id;
+  const idPol = byDest('Полуторка'), idBal = byDest('Балабине');
+  ({ state } = processIngest(state, { channelId: 'z', id: 11, replyTo: 10, region: ZR, text: 'Від Полуторки повз Старе місто на Центр',
+    ai: { targets: [zjet('over', P('Старе Місто', 47.8123, 35.1795), P('Центр', 47.8388, 35.1396), { from_location: 'Полуторка' })] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'z', id: 12, replyTo: 10, region: ZR, text: 'Від Балабине на Селище Мокрянка',
+    ai: { targets: [zjet('over', bal, P('Мокрянка', 47.8132, 35.2265))] } }, T + 90_000));
+  assert.equal(state.markers[idPol].destination.label, 'Центр');
+  assert.equal(state.markers[idBal].destination.label, 'Мокрянка');
+  assert.equal(live(state).length, 3);
+});
+
+test('"📡 Станом на 21:46: 2х на Ковчин" is a full list; a target that already left for another oblast stays', () => {
+  const C = 'Чернігівська область';
+  const cj = (dest, lat, lon, count = 1) => ({ type: 'Реактивний БпЛА', mode: 'course', count, region: C, target_point: dest, destination_coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 1, region: C, text: '📡 **Станом на 21:35:** - 1х реактивний на Косачівку - 1х на Гірськ',
+    ai: { targets: [cj('Косачівка', 51.10, 31.30), cj('Гірськ', 52.05, 32.0)] } }, T);
+  const left = Object.values(state.markers).find((m) => m.destination.label === 'Косачівка').id;
+  ({ state } = processIngest(state, { channelId: 'rc', id: 2, replyTo: 1, region: C, text: 'Вилетів на Київщину.',
+    ai: { targets: [{ ...cj('Київська область', 50.45, 30.9), target_id: left }] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'rc', id: 3, region: C, text: '📡 **Станом на 21:46:** - 2х реактивні на Ковчин',
+    ai: { targets: [cj('Ковчин', 51.98, 31.95, 2)] } }, T + 11 * 60_000));
+  const alive = live(state);
+  assert.equal(alive.length, 2);
+  assert.ok(alive.some((m) => m.id === left));
+  assert.equal(alive.find((m) => m.id !== left).count, 2);
+});
+
+test('A target that flew past its X (Глибочиця → Черняхів → Вільськ) stops heading back to X', () => {
+  const ZH = 'Житомирська область';
+  const j = (at, dest) => ({ type: 'Реактивний БпЛА', mode: at ? 'over' : 'course', region: ZH,
+    ...(at ? { location_name: at.name, coordinates: { lat: at.lat, lon: at.lon } } : {}),
+    ...(dest ? { target_point: dest.name, destination_coordinates: { lat: dest.lat, lon: dest.lon } } : {}) });
+  let { state } = processIngest(createState(), { channelId: 'zh', id: 1, region: ZH, text: 'Коростишів на Глибочицю',
+    ai: { targets: [j(P('Коростишів', 50.317, 29.054), P('Глибочиця', 50.2806, 28.7798))] } }, T);
+  ({ state } = processIngest(state, { channelId: 'zh', id: 2, region: ZH, text: 'Вереси', ai: { targets: [j(P('Вереси', 50.338, 28.758))] } }, T + 4 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'zh', id: 3, region: ZH, text: 'Черняхів', ai: { targets: [j(P('Черняхів', 50.454, 28.673))] } }, T + 5 * 60_000));
+  const [m] = live(state);
+  assert.equal(live(state).length, 1);
+  assert.equal(m.destination, null);
+  assert.equal(m.targetPoint, null);
+});
+
+test('"Другий реактивний також тут, 2 на Високогірне" merges the two targets into one group', () => {
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: ZR, text: 'Реактив Півколо', ai: { targets: [zjet('over', P('Півколо', 47.8693, 35.0578))] } }, T);
+  ({ state } = processIngest(state, { channelId: 'z', id: 2, region: ZR, text: 'Реактив Скворцова', ai: { targets: [zjet('over', P('Скворцова', 47.8998, 35.2399))] } }, T + 10_000));
+  const first = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'z', id: 3, replyTo: 1, region: ZR, text: 'Другий реактивний також тут 2 на Високогірне',
+    ai: { targets: [zjet('over', P('Півколо', 47.8693, 35.0578), P('Високогірне', 47.8517, 34.9571), { count: 2 })] } }, T + 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(state.markers[first].count, 2);
+});
+
+test('The update event carries the final state of the target (new course, not the old one)', () => {
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: ZR, text: 'Реактив від Осіпка на Широке',
+    ai: { targets: [zjet('over', P('Володимирівське', 47.89, 35.05), P('Широке', 47.9104, 34.9012))] } }, T);
+  const r = processIngest(state, { channelId: 'z', id: 2, replyTo: 1, region: ZR, text: 'Завертає повз Володимирівське на Кічкас',
+    ai: { targets: [zjet('over', P('Володимирівське', 47.89, 35.06), P('Кічкас', 47.8941, 35.1491))] } }, T + 60_000);
+  const ev = r.events.find((e) => e.type === 'marker:update');
+  assert.equal(ev.marker.destination.label, 'Кічкас');
+});
+
+test('"Біляївка/Буялик", "Суми/р-н": one target — course to the first, then the next', async () => {
+  const { expandTextRow } = await import('../ai-processor.mjs');
+  const a = expandTextRow(['JT', 1, 'course', null, 'Біляївка/Буялик', null, null, null, null, [], null]);
+  assert.equal(a.target_point, 'Біляївка');
+  assert.deepEqual(a.route, ['Буялик']);
+  assert.equal(expandTextRow(['SH', 1, 'course', null, 'Суми/р-н', null, null, null, null, [], null]).target_point, 'Суми');
+});

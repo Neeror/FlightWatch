@@ -126,21 +126,23 @@ test('plain duplicate source is ignored', () => {
   assert.deepEqual(again.logs, ['duplicate source ignored']);
 });
 
-test('stale UAV leaves the map at once, stays in memory 10 min, then is purged', () => {
+test('UAV silent 15 min leaves the map, stays in memory 10 min more, then is purged', () => {
   const result = processIngest(createState(), post(1, [uav()]), T);
-  let alarm = processAlarm(result.state, T + 12 * 60_000);
+  assert.equal(processAlarm(result.state, T + 14 * 60_000).events.length, 0);
+  let alarm = processAlarm(result.state, T + 15 * 60_000);
   assert.equal(alarm.events[0].type, 'marker:delete');
-  assert.equal(serializeMarkers(alarm.state, T + 12 * 60_000).length, 0);
+  assert.equal(serializeMarkers(alarm.state, T + 15 * 60_000).length, 0);
   assert.equal(Object.keys(alarm.state.markers).length, 1);
-  alarm = processAlarm(alarm.state, T + 22 * 60_000);
+  assert.equal(Object.keys(processAlarm(alarm.state, T + 24 * 60_000).state.markers).length, 1);
+  alarm = processAlarm(alarm.state, T + 25 * 60_000);
   assert.equal(Object.keys(alarm.state.markers).length, 0);
 });
 
 test('a vanished target comes back with the same id when reported again within 10 min', () => {
   const first = processIngest(createState(), post(1, [uav()]), T);
   const id = first.events[0].marker.id;
-  const alarm = processAlarm(first.state, T + 12 * 60_000);
-  const again = processIngest(alarm.state, post(2, [uav({ coordinates: { lat: 50.05, lon: 30.05 } })]), T + 15 * 60_000);
+  const alarm = processAlarm(first.state, T + 15 * 60_000);
+  const again = processIngest(alarm.state, post(2, [uav({ coordinates: { lat: 50.05, lon: 30.05 } })]), T + 18 * 60_000);
   assert.equal(again.events[0].marker.id, id);
   assert.equal(again.events[0].marker.status, 'active');
   assert.equal(serializeMarkers(again.state, T + 15 * 60_000).length, 1);

@@ -203,3 +203,29 @@ test('A fix ahead on the target course, within reach, continues that target', ()
   assert.equal(Object.keys(state.markers).length, 1);
   assert.equal(state.markers[id].destination.label, 'Космічний');
 });
+
+test('Zaporizhzhia local names resolve to city districts, not same-name villages elsewhere', async () => {
+  const { findLandmark } = await import('../city-landmarks.mjs');
+  const Z = 'Запорізька область';
+  const at = (n) => findLandmark(n, Z)?.coordinates;
+  for (const n of ['Мокрянка', 'Тельмана', 'Діагональна', 'Піски', 'Малого', 'Бородок', 'Вирва', 'Обласну', 'Богатирівка']) {
+    const c = at(n);
+    assert.ok(c && Math.abs(c.lat - 47.84) < 0.12 && Math.abs(c.lon - 35.14) < 0.15, n);
+  }
+  assert.ok(at('Космос').lat < 47.8, 'Космос — південний схід міста');
+});
+
+test('A target lost and later revived by a course starts where it was lost, not extrapolated', async () => {
+  const { positionAt } = await import('../marker-tracker.mjs');
+  const Z = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: Z, text: 'Реактив Люцерна курс Мокрянка',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', region: Z, location_name: 'Люцерна', coordinates: { lat: 47.925, lon: 35.247 },
+      target_point: 'Мокрянка', destination_coordinates: { lat: 47.813, lon: 35.227 } }] } }, T);
+  const id = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'z', id: 2, replyTo: 1, region: Z, text: 'Не фіксується',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'clear', status: 'lost', region: Z }] } }, T + 60_000));
+  assert.equal(state.markers[id].status, 'deleted');
+  const lostAt = positionAt(state.markers[id], T + 60_000);
+  const later = positionAt(state.markers[id], T + 10 * 60_000);
+  assert.ok(Math.abs(later.lat - lostAt.lat) < 1e-6 && Math.abs(later.lon - lostAt.lon) < 1e-6, 'зникла ціль не летить далі');
+});

@@ -9,3 +9,4 @@ telegram-ingest/config.json
 telegram-ingest/logs/
 telegram-ingest/media/
 telegram-ingest/*.log
+tools/osm-places/data/

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createState, processIngest } from '../marker-tracker.mjs';
+import { createState, processIngest, processAlarm, positionAt, haversineKm } from '../marker-tracker.mjs';
 import { mergeSiblingCourses, mergeCourseIntoMap, channelAwareResolver } from '../resolve-targets.mjs';
 import { findLandmark } from '../city-landmarks.mjs';
 import { findLocation } from '../gazetteer.mjs';
@@ -62,9 +62,13 @@ test('city districts resolve inside the channel city, renamed cities resolve', (
 });
 
 test('regional channel rejects a far namesake village and foreign regions', async () => {
-  const far = async () => ({ ok: true, coordinates: { lat: 49.31, lon: 29.67 }, matchedName: 'Росішки', method: 'exact-national', entry: { region: 'Київська область' } });
+  const far = async (name) => ({ ok: true, coordinates: { lat: 49.31, lon: 29.67 }, matchedName: name, method: 'exact-national', entry: { region: 'Київська область' } });
   const resolve = channelAwareResolver(far, 'Дніпропетровська область');
-  assert.equal((await resolve('Росішки', { region: 'Дніпропетровська область' }, null)).reason, 'far-from-channel');
+  // Київське село-тезка відкидаємо; справжні Росішки Дніпропетровщини (немає в довіднику) — з OpenStreetMap
+  const own = await resolve('Росішки', { region: 'Дніпропетровська область' }, null);
+  assert.equal(own.method, 'osm');
+  assert.equal(own.entry.region, 'Дніпропетровська область');
+  assert.equal((await resolve('Немає Такого Села', { region: 'Дніпропетровська область' }, null)).reason, 'far-from-channel');
   assert.equal((await resolve('над брянською', {}, null)).reason, 'abroad');
   const oblast = await resolve('Полтавщина', {}, null, { asDestination: true });
   assert.equal(oblast.matchedName, 'Полтавська область');
@@ -396,4 +400,124 @@ test('Volyn → Rivne: "на Цумань" (Lutsk), then "Рівненщина: 
     ai: { targets: [j(R, rivne)] } }, T + 150_000));
   assert.equal(live(state).length, 1);
   assert.equal(live(state)[0].destination.label, 'Рівне');
+});
+
+// ── 11.12: правила з нічної та денної перевірки ──
+const jt = (region, dest, extra = {}) => ({ type: 'Реактивний БпЛА', mode: 'course', count: 1, region, target_point: dest.name, destination_coordinates: { lat: dest.lat, lon: dest.lon }, ...extra });
+const jtOver = (region, here, dest = null, extra = {}) => ({ type: 'Реактивний БпЛА', mode: 'over', count: 1, region, location_name: here.name, coordinates: { lat: here.lat, lon: here.lon },
+  ...(dest ? { target_point: dest.name, destination_coordinates: { lat: dest.lat, lon: dest.lon } } : {}), ...extra });
+
+test('«Новий» from another oblast part of a national post does not make the Zhytomyr row a new target', () => {
+  const Z = 'Житомирська область', C = 'Чернігівська область';
+  const narodychi = P('Народичі', 51.2, 29.08), ovruch = P('Овруч', 51.32, 28.8), horodnia = P('Городня', 51.89, 31.6);
+  let { state } = processIngest(createState(), { channelId: 'ad', id: 1, region: Z, text: '+1 РБпЛА курсом на Народичі', ai: { targets: [jt(Z, narodychi)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'er', id: 2, region: null, coveredRegions: [Z, C],
+    text: 'Житомирщина: - РБпЛА вздовж кордону північніше Овруча\nЧернігівщина: - Новий з Брянщини на Городню',
+    ai: { targets: [jtOver(Z, ovruch), jt(C, horodnia, { from_location: 'Брянська область' })] } }, T + 5 * 60_000));
+  assert.equal(live(state).filter((m) => m.region === Z).length, 1);
+});
+
+test('Two replies to one unknown parent 115 km apart in 2 minutes are two targets', () => {
+  const C = 'Чернігівська область';
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 36, replyTo: 35, region: C, text: 'Реактивний пролітає на Дорогинку.', ai: { targets: [jt(C, P('Дорогинка', 50.97, 32.26))] } }, T);
+  ({ state } = processIngest(state, { channelId: 'rc', id: 37, replyTo: 35, region: C, text: 'Пролітає на Тихоновичі.', ai: { targets: [jt(C, P('Тихоновичі', 52.01, 32.14))] } }, T + 2 * 60_000));
+  assert.equal(live(state).length, 2);
+});
+
+test('A national row does not raise the count or retarget a jet the regional channel just created', () => {
+  const D = 'Дніпропетровська область';
+  let { state } = processIngest(createState(), { channelId: 'zp', id: 1, region: 'Запорізька область', text: 'Реактивний зі сходу на Покровське (Дніпропетровщина)',
+    ai: { targets: [jt(D, P('Покровське', 47.98, 36.23))] } }, T);
+  ({ state } = processIngest(state, { channelId: 'pv', id: 9, region: null, coveredRegions: [D], text: '✈️Дніпропетровщина: →Васильківка/Синельникове (2х).',
+    ai: { targets: [{ ...jt(D, P('Васильківка', 48.21, 36.03)), type: 'unknown', count: 2 }] } }, T + 5 * 60_000));
+  const m = live(state)[0];
+  assert.equal(m.count, 1);
+  assert.equal(m.destination.label, 'Покровське');
+});
+
+test('Regional thread: «Вже 4 од.» after 6 sets 4; «+3, загалом 9» is the same group, count 9', () => {
+  const K = 'Херсонська область', vys = P('Високопілля', 47.48, 33.53);
+  const sh = (n, extra = {}) => ({ type: 'Ударний БпЛА', mode: 'course', count: n, region: K, target_point: vys.name, destination_coordinates: { lat: vys.lat, lon: vys.lon }, ...extra });
+  let { state } = processIngest(createState(), { channelId: 'ks', id: 1, region: K, text: '6х шахедів на Високопілля', ai: { targets: [sh(6)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'ks', id: 2, replyTo: 1, region: K, text: '⚠️ +3, загалом 9.', ai: { targets: [sh(9)] } }, T + 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].count, 9);
+  ({ state } = processIngest(state, { channelId: 'ks', id: 3, replyTo: 2, region: K, text: '⚠️ Вже 4 од.', ai: { targets: [sh(4)] } }, T + 2 * 60_000));
+  assert.equal(live(state)[0].count, 4);
+});
+
+test('A drone keeps flying past its named point (slower); a circling one stays there', () => {
+  const D = 'Дніпропетровська область', shakh = P('Шахтарське', 48.35, 36.44);
+  let { state } = processIngest(createState(), { channelId: 'dn', id: 1, region: D, text: 'Реактивний на Шахтарське', ai: { targets: [jtOver(D, P('Межова', 48.25, 36.73), shakh)] } }, T);
+  const m = live(state)[0];
+  const later = positionAt(m, T + 30 * 60_000);
+  assert.ok(haversineKm(later, shakh) > 15, 'летить далі тим самим курсом (але не далі 25 км — потім замирає)');
+  ({ state } = processIngest(state, { channelId: 'dn', id: 2, region: D, text: '2 реактиви продовжують кружляти біля Шахтарського', ai: { targets: [jtOver(D, shakh, null, { count: 2 })] } }, T + 60_000));
+  const c = live(state)[0];
+  assert.ok(c.loiter);
+  assert.ok(haversineKm(positionAt(c, T + 20 * 60_000), shakh) < 5, 'кружляє — лишається біля Шахтарського');
+});
+
+test('Jet speeds: Герань-5К5 defaults faster than a plain jet', () => {
+  const D = 'Дніпропетровська область';
+  let { state } = processIngest(createState(), { channelId: 'a', id: 1, region: D, text: 'Реактивний на Павлоград', ai: { targets: [jt(D, PAVLOHRAD)] } }, T);
+  let { state: s2 } = processIngest(createState(), { channelId: 'a', id: 1, region: D, text: 'Герань-5К5 на Павлоград', ai: { targets: [{ ...jt(D, PAVLOHRAD), type: 'Реактивний БпЛА «Герань-5К5»' }] } }, T);
+  assert.equal(live(state)[0].speedKmh, 550);
+  assert.equal(live(s2)[0].speedKmh, 700);
+});
+
+test('«зі сходу» course does not attach to a jet that would fly there from the west', () => {
+  const Zp = 'Запорізька область', kichkas = P('Запоріжжя, Кічкас', 47.84, 35.09), maks = P('Максимівка', 48.05, 35.66);
+  let { state } = processIngest(createState(), { channelId: 'zp', id: 1, region: Zp, text: 'На Кічкас', ai: { targets: [jtOver(Zp, P('Запоріжжя, Хортицький', 47.8, 35.03), kichkas)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'zp', id: 2, region: Zp, text: 'Реактивний на Максимівку зі сходу', ai: { targets: [jt(Zp, maks, { course_deg: 270 })] } }, T + 3 * 60_000));
+  assert.equal(live(state).length, 2);
+});
+
+test('карта обласного каналу без шахеда, якого дав лише загальний канал, — його прибирає', () => {
+  const D = 'Дніпропетровська область';
+  const sh = (extra) => ({ type: 'Ударний БпЛА', count: 1, region: D, ...extra });
+  let { state } = processIngest(createState(), { channelId: 'kudy', id: 1, region: null, text: 'Дніпропетровщина: БпЛА курсом на Томаківку',
+    ai: { targets: [sh({ mode: 'course', target_point: 'Томаківка', destination_coordinates: { lat: 47.81, lon: 34.75 } })] } }, T);
+  assert.equal(live(state).length, 1);
+  ({ state } = processIngest(state, { channelId: 'radar', id: 2, region: D, text: '',
+    ai: { targets: [sh({ mode: 'over', coordinates: { lat: 48.33, lon: 34.43 }, position_source: 'map', position_error_km: 10 })] } }, T + 8 * 60_000));
+  const alive = live(state);
+  assert.equal(alive.length, 1);
+  assert.ok(haversineKm(alive[0].position, { lat: 48.33, lon: 34.43 }) < 15, 'лишилась ціль з карти');
+});
+
+test('відповідь без цілі («Дорозвідка») не рве гілку: наступна відповідь на неї — та сама ціль', () => {
+  const D = 'Дніпропетровська область';
+  const sh = (extra) => ({ type: 'Ударний БпЛА', count: 1, region: D, ...extra });
+  let { state } = processIngest(createState(), { channelId: 'r', id: 1, region: D, text: 'Шахед на Затишне',
+    ai: { targets: [sh({ mode: 'course', target_point: 'Затишне', destination_coordinates: { lat: 48.06, lon: 34.27 } })] } }, T);
+  ({ state } = processIngest(state, { channelId: 'r', id: 2, replyTo: 1, region: D, text: 'Дорозвідка', ai: { targets: [] } }, T + 60_000));
+  const m = live(state)[0];
+  assert.ok(m.messages.includes('r:2'));
+});
+
+test('КАБ на Ізюм стартує від ЛБЗ (схід), а не від кордону з РФ', () => {
+  const K = 'Харківська область';
+  const { state } = processIngest(createState(), { channelId: 'k', id: 1, region: K, text: 'КАБ на Ізюм',
+    ai: { targets: [{ type: 'КАБ', mode: 'course', count: 1, region: K, target_point: 'Ізюм', destination_coordinates: { lat: 49.21, lon: 37.26 } }] } }, T);
+  const m = live(state)[0];
+  assert.ok(m.position.lon > 37.4 && m.position.lat < 49.6, `старт ${m.position.lat},${m.position.lon}`);
+});
+
+test('ціль вилетіла за ДКУ (у бік Росії) — прибираємо', () => {
+  const S = 'Сумська область';
+  let { state } = processIngest(createState(), { channelId: 's', id: 1, region: S, text: 'Шахед над Сумами курсом на північ',
+    ai: { targets: [{ type: 'Ударний БпЛА', mode: 'over', count: 1, region: S, coordinates: { lat: 51.3, lon: 34.6 }, course_deg: 20 }] } }, T);
+  assert.equal(live(state).length, 1);
+  ({ state } = processAlarm(state, T + 8 * 60_000)); // ще не тайм-аут — прибрано саме за кордон
+  assert.equal(live(state).length, 0);
+});
+
+test('реактивний з карти летів на північ, загальний канал дав «→Лозова» — та сама ціль, не дубль', () => {
+  const D = 'Дніпропетровська область', K = 'Харківська область';
+  let { state } = processIngest(createState(), { channelId: 'radar', id: 1, region: D, text: '',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', count: 1, region: D, coordinates: { lat: 48.39, lon: 36.49 }, position_source: 'map', position_error_km: 8, course_deg: 5 }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'nat', id: 2, region: null, text: '✈️Харківщина: →Лозова/р-н.',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'course', count: 1, region: K, target_point: 'Лозова', destination_coordinates: { lat: 48.89, lon: 36.32 } }] } }, T + 9 * 60_000));
+  assert.equal(live(state).length, 1);
 });

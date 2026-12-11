@@ -81,7 +81,11 @@ if (cmd === 'new') {
   console.log(`— ${all.length} повідомлень`);
 } else if (cmd === 'post') {
   const labels = JSON.parse(fs.readFileSync(process.argv[3], 'utf8'));
+  { const dates = readMessages(); labels.sort((a, b) => (Number(dates.get(a.ref)?.date) || 0) - (Number(dates.get(b.ref)?.date) || 0)); }
   const msgs = readMessages();
+  // --shift: уся порція зсувається в часі так, щоб останнє повідомлення було «щойно» — проміжки між ними зберігаються
+  const lastDate = Math.max(0, ...labels.map((l) => Number(msgs.get(l.ref)?.date) || 0));
+  const shift = process.argv.includes('--shift') && lastDate ? Math.max(0, Math.floor(Date.now() / 1000) - 30 - lastDate) : 0;
   for (const label of labels) {
     const p = msgs.get(label.ref);
     if (!p) { console.log(`✗ ${label.ref}: немає в логу`); continue; }
@@ -90,7 +94,7 @@ if (cmd === 'new') {
     const files = (p.media || []).filter((m) => m?.path).map((m) => path.resolve(root, 'telegram-ingest', m.path));
     Object.defineProperty(analysis, 'imageFiles', { value: files, enumerable: false });
     // свіжий час: щоб ціль була жива на мапі, навіть якщо розбір трохи запізнився
-    const payload = { ...p, date: Math.max(Number(p.date) || 0, Math.floor(Date.now() / 1000) - 60), media: [] };
+    const payload = { ...p, date: shift ? (Number(p.date) || 0) + shift : Math.max(Number(p.date) || 0, Math.floor(Date.now() / 1000) - 60), media: [] };
     const ctx = await context(String(p.channelId));
     const resolved = await resolveTargets(analysis, payload, ctx, {
       resolveName,
@@ -98,7 +102,7 @@ if (cmd === 'new') {
     });
     fs.mkdirSync(path.dirname(teacherLog), { recursive: true });
     fs.appendFileSync(teacherLog, JSON.stringify({ ...p, ai: analysis, aiProcessedAt: new Date().toISOString(), teacher: true }) + '\n');
-    if (resolved.length) await postToWorker({ ...payload, ai: { ...analysis, targets: resolved } });
+    if (resolved.length || payload.replyTo != null || (payload.region && /брянщ|курщ|бєлгородщ|білгородщ/iu.test(String(payload.text || '')))) await postToWorker({ ...payload, ai: { ...analysis, targets: resolved } });
     console.log(`✓ ${label.ref}: ${resolved.map((t) => `${t.mode} ${t.type}×${t.count || 1} ${t.location_name || ''}${t.target_point ? '→' + t.target_point : ''}${t.coordinates ? ` @${t.coordinates.lat.toFixed(2)},${t.coordinates.lon.toFixed(2)}` : ''}`).join(' | ') || 'без цілей'}`);
   }
 }

@@ -10,12 +10,16 @@
  */
 import fs from 'node:fs';
 import { findLocation, regionCentroid } from './gazetteer.mjs';
-import { findLandmark } from './city-landmarks.mjs';
-import { NEW_TARGET_RE, parentIsSummary } from './marker-tracker.mjs';
+import { findLandmark as curatedLandmark } from './city-landmarks.mjs';
+import { findCityDistrict, findOsmPlace } from './osm-places.mjs';
+
+// Район обласного центру: спершу вручну перевірені, далі мікрорайони з OpenStreetMap
+const findLandmark = (name, region) => curatedLandmark(name, region) || findCityDistrict(name, region);
+import { NEW_TARGET_RE, parentIsSummary, kindOfTarget } from './marker-tracker.mjs';
 import { georeference, imageSize, bearingDeg, validXY } from './map-georef.mjs';
 import { directionPoint, canonicalRegion, cardinalCourse } from './directions.mjs';
 import { isDeepEnemyArea } from './occupied.mjs';
-import { mapIgnoresOccupied } from './channel-profiles.mjs';
+import { mapIgnoresOccupied, mapArrowIsTrail } from './channel-profiles.mjs';
 
 const R = 6371;
 const toRad = (n) => n * Math.PI / 180;
@@ -44,11 +48,12 @@ export function modeOf(target) {
 }
 
 /** Ціль, на повідомлення про яку відповідає цей пост (гілка відповідей обласного каналу). */
-function replyPrevious(context, payload) {
+function replyPrevious(context, payload, target = null) {
   if (payload?.replyTo == null || NEW_TARGET_RE.test(String(payload?.text || '')) || parentIsSummary(payload)) return null;
   const ref = `${payload.channelId ?? ''}:${payload.replyTo}`;
   // З батьківського поста вийшло кілька цілей (карта, зведення) — невідомо, про яку відповідь.
-  const found = context.filter((m) => (m.messages || []).includes(ref));
+  const kind = target ? kindOfTarget(target) : 'other';
+  const found = context.filter((m) => (m.messages || []).includes(ref) && (!m.kind || m.kind === kind || (m.kind !== 'kab' && kind !== 'kab' && (m.kind === 'other' || kind === 'other'))));
   return found.length === 1 ? found[0] : null;
 }
 
@@ -60,7 +65,10 @@ function pickPrevious(context, target) {
   }
   const name = String(target?.location_name || '').toLowerCase();
   if (name) {
-    const byName = context.find((marker) => String(marker.location || marker.targetPoint || '').toLowerCase() === name);
+    // лише ціль того ж виду: «КАБи повз Розумівку» — не реактивний, що стоїть біля Розумівки
+    const kind = kindOfTarget(target);
+    const fits = (m) => !m.kind || m.kind === kind || (m.kind !== 'kab' && kind !== 'kab' && (m.kind === 'other' || kind === 'other'));
+    const byName = context.find((marker) => fits(marker) && String(marker.location || marker.targetPoint || '').toLowerCase() === name);
     if (byName) return byName;
   }
   return null;
@@ -154,7 +162,7 @@ function isCommunityCentre(entry) {
 
 export function channelAwareResolver(resolveName, channelRegion) {
   const centre = channelRegion ? regionCentroid(channelRegion) : null;
-  return async function resolve(name, target, near, { asDestination = false } = {}) {
+  return async function resolve(name, target, near, { asDestination = false, trusted = true } = {}) {
     const region = target?.region || null;
     const regions = [...new Set([region, channelRegion].filter(Boolean))];
     const nearCity = (r) => {
@@ -178,6 +186,15 @@ export function channelAwareResolver(resolveName, channelRegion) {
       return { ok: false, reason: 'abroad', name };
     }
     const found = await resolveName(name, target, near);
+    // Довідник знає однойменне село області, але далеко від цілі, а OpenStreetMap — поруч з нею («Підгірне» біля Новосолоного,
+    // а не на півдні області): беремо те, що поруч.
+    // лише від надійного якоря (попереднє місце цієї ж цілі, карта): випадкова ціль каналу — не підказка («Лука» біля Києва)
+    if (trusted && found?.ok && near && !['landmark', 'major-city', 'regional-verified'].includes(found.method) && distanceKm(near, found.coordinates) > 25) {
+      // двоє однойменних сіл в області (Осьмаки біля Мени й під Сосницею): поруч із ціллю — те, про яке канал
+      const osmNear = findOsmPlace(name, regions, near, { exact: true });
+      const far = distanceKm(near, found.coordinates);
+      if (osmNear && distanceKm(near, osmNear.coordinates) <= 40 && (far > 80 || distanceKm(near, osmNear.coordinates) * 2 < far)) return osmNear;
+    }
     // Ціль-«якір» далеко від міста, але назва — і район міста, і село: беремо ближче до якоря.
     // Якір буває хибним (сусідня область, попередня помилка) — тож лише порівняння, не заборона.
     if (farLandmark && (!found?.ok || distanceKm(near, farLandmark.coordinates) <= distanceKm(near, found.coordinates) + 15)) return farLandmark;
@@ -187,6 +204,9 @@ export function channelAwareResolver(resolveName, channelRegion) {
       if (!inScope && distanceKm(found.coordinates, centre) > FAR_KM) {
         // однойменне місце в іншій області — спершу район/мікрорайон міста каналу («Соцмісто», «Півколо»)
         for (const r of regions) { const hit = findLandmark(name, r); if (hit) return hit; }
+        // село області каналу, якого немає в загальному довіднику («Росішки», «Богуслав» на Дніпропетровщині) — з OpenStreetMap
+        const osm = findOsmPlace(name, regions, near);
+        if (osm) return osm;
         return { ok: false, reason: 'far-from-channel', name, variants: [found.entry].filter(Boolean) };
       }
     }
@@ -206,6 +226,9 @@ export function channelAwareResolver(resolveName, channelRegion) {
         const hit = findLandmark(name, r);
         if (hit) return hit;
       }
+      // урочище, хутір, водосховище, мікрорайон іншого міста області — з OpenStreetMap
+      const osm = findOsmPlace(name, regions, near);
+      if (osm) return osm;
     }
     return found;
   };
@@ -219,7 +242,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
   const replyRows = [];
 
   for (const target of analysis?.targets || []) {
-    const replied = !target.target_id && target.mode !== 'clear' ? replyPrevious(context, payload) : null;
+    const replied = !target.target_id && target.mode !== 'clear' ? replyPrevious(context, payload, target) : null;
     const previous = pickPrevious(context, target) || replied;
     const mode = modeOf(target);
     // «Тернопільщина:», «Рівне:» → офіційна назва області: і для пошуку, і для зіставлення серій.
@@ -244,7 +267,12 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
       if (ref?.ok) {
         mapPos = ref.toLatLon(target.map);
         const head = { x: target.map.head_x, y: target.map.head_y };
-        if (validXY(head)) mapHead = ref.toLatLon(head);
+        if (validXY(head) && mapArrowIsTrail(payload?.chatRef)) {
+          // стрілка пройденого шляху: ціль на вістрі; x,y — точка на останньому відрізку перед наконечником
+          const q = { x: head.x + (head.x - target.map.x) * 0.3, y: head.y + (head.y - target.map.y) * 0.3 };
+          mapPos = ref.toLatLon(head);
+          mapHead = validXY(q) ? ref.toLatLon(q) : null;
+        } else if (validXY(head)) mapHead = ref.toLatLon(head);
         else if (target.map.heading_img != null && Number.isFinite(Number(target.map.heading_img))) {
           // Іконка без стрілки: ніс дивиться під кутом h на картинці → крок 2% висоти в цей бік,
           // переведений у координати з урахуванням повороту карти.
@@ -260,12 +288,13 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     }
 
     const anchor = previous?.position || mapPos || near;
+    const trusted = Boolean(previous?.position || mapPos);
 
     // Точка призначення і подальші точки маршруту.
     const destName = target.target_point || target.targetPoint || (mode === 'course' ? target.location_name : null);
     let dest = null;
     if (destName) {
-      dest = await resolveName(destName, { ...target, region }, anchor, { asDestination: true });
+      dest = await resolveName(destName, { ...target, region }, anchor, { asDestination: true, trusted });
       if (dest?.ok && dest.method === 'oblast' && !mapPos && !previous) {
         // «Пішов на Харківщину» з Дніпропетровщини: ціль ще у своїй області й летить до межі.
         // Точка призначення — посередині між центрами областей, захід — з боку своєї області.
@@ -286,7 +315,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     }
     const waypoints = [];
     for (const name of Array.isArray(target.route) ? target.route.filter(Boolean) : []) {
-      const hit = await resolveName(name, { ...target, region }, dest?.coordinates || anchor);
+      const hit = await resolveName(name, { ...target, region }, dest?.coordinates || anchor, { trusted: Boolean(dest?.coordinates) || trusted });
       if (hit?.ok) waypoints.push({ ...hit.coordinates, name: hit.matchedName });
     }
     if (waypoints.length) cleaned.waypoints_coordinates = waypoints.slice(0, 8);
@@ -300,7 +329,14 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
         // «із заходу», «з пн-сх» → курс заходу, якщо явного курсу ще немає
         if (cleaned.course_deg == null) cleaned.course_deg = card;
       } else if (mode === 'course' && !mapPos) {
-        const from = await resolveName(target.from_location, { ...target, region }, anchor);
+        // «звідки» шукаємо біля «куди»: ціль летить з Перегонівки (Кіровоградщина) на Умань, а не з київської тезки за 140 км
+        const destPoint = cleaned.destination_coordinates || null;
+        let from = await resolveName(target.from_location, { ...target, region }, destPoint || anchor);
+        if (from?.ok && destPoint && distanceKm(from.coordinates, destPoint) > 150) {
+          // в області рядка (часто це область «куди») — далека тезка; шукаємо по країні біля «куди»
+          const anywhere = await resolveName(target.from_location, { ...target, region: null }, destPoint);
+          from = anywhere?.ok && distanceKm(anywhere.coordinates, destPoint) <= 150 ? anywhere : null;
+        }
         if (from?.ok) cleaned.coordinates = from.coordinates;
       }
     }
@@ -317,7 +353,7 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     const name = target.location_name || target.location || (!mapPos ? target.from_location : null);
     let placed = null;
     if (name) {
-      const resolved = await resolveName(name, { ...target, region }, anchor);
+      const resolved = await resolveName(name, { ...target, region }, anchor, { trusted });
       if (resolved?.ok) {
         // Підпис з карти може належати сусідньому селу — довіряємо назві, лише якщо вона біля іконки.
         const agrees = !mapPos || distanceKm(resolved.coordinates, mapPos) <= Math.max(30, 2.5 * (mapError || 0));
@@ -377,8 +413,12 @@ function listedTogether(text, a, b) {
 export function mergeSiblingCourses(rows, text = '') {
   const kept = [];
   // «1х на Корюківку, 1х на Охрамієвичі», «1 на Козелець 2 в сектор…» — кожна ціль з окремою кількістю: не зливаємо.
-  const counted = (String(text || '').match(/(^|[\s(•▪-])\d+\s?[хx](?=[\s).,]|$)|(^|\s)\d+\s(?=на\s|в\s|над\s|біля\s|реактив|шахед|бпла)/giu) || []).length;
+  // «🔻1 Ударний БПЛА на Кочеток 🔻1 Ударний БПЛА на Шестакове» — цифра після емодзі теж рахується
+  const counted = (String(text || '').match(/(^|[^\p{L}\p{N}])\d+\s?[хx](?=[\s).,]|$)|(^|[^\p{L}\p{N}])\d+\s(?=на\s|в\s|над\s|біля\s|реактив|шахед|ударн|бпла|дрон|молні)/giu) || []).length;
   if (counted >= 2) return rows;
+  // «Реактив на Долинське Реактив на Нове Запоріжжя» — тип названо двічі: дві цілі, навіть якщо міста поруч
+  const typed = (String(text || '').match(/(^|[\s.!,;:•▪-])(реактив|шахед|мопед|молні|герань|рбпла|бпла|дрон)/giu) || []).length;
+  if (typed >= 2 && rows.length === typed) return rows;
   for (const row of rows) {
     const free = row.mode === 'course' && !row.coordinates && row.destination_coordinates;
     const host = free && kept.find((k) => k.mode === 'course' && !k.coordinates && k.destination_coordinates

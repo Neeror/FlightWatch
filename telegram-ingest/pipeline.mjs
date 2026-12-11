@@ -216,7 +216,9 @@ function pumpAiQueue() {
 
       if (dryRun) {
         console.log(`[dry-run] ${payload.chatRef}/${payload.id}: ${resolvedTargets.length} resolved targets; Worker POST skipped`);
-      } else if (resolvedTargets.length) {
+      // «Новий реактивний на Брянщині» — цілі на мапі ще немає, але трекер має знати, що з-за кордону зайде нова
+      // відповідь без цілі теж шлемо: трекер чіпляє її до гілки цілі, щоб наступна відповідь на неї знайшла ціль
+      } else if (resolvedTargets.length || payload.replyTo != null || (payload.region && ABROAD_ENTRY_RE.test(String(payload.text || ''))) ) {
         const posted = await postToWorker({ ...payload, ai: { ...analysis, targets: resolvedTargets } });
         if (posted) contextCache.delete(payload.channelId);
       }
@@ -234,5 +236,6 @@ function pumpAiQueue() {
 }
 
 
+const ABROAD_ENTRY_RE = /брянщ|курщ|бєлгородщ|білгородщ/iu;
 export { queueAi, rememberMessage, postToWorker, loadContext, pumpAiQueue };
 export function queueSize() { return aiQueue.length + aiActive; }

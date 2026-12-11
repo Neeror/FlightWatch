@@ -95,7 +95,7 @@ test('two fixes produce a measured speed and bearing', () => {
   const id = result.events[0].marker.id;
   result = processIngest(result.state, post(2, [{ type: 'БпЛА', mode: 'over', coordinates: { lat: 50.2, lon: 30.2 } }]), T + 10 * 60_000);
   const marker = result.state.markers[id];
-  assert.ok(marker.speedKmh > 100 && marker.speedKmh < 250);
+  assert.ok(marker.cruiseKmh > 100 && marker.cruiseKmh < 250, 'крейсерська з двох фіксів');
   assert.ok(marker.bearing > 30 && marker.bearing < 60);
   assert.equal(marker.history.length, 2);
 });
@@ -116,7 +116,9 @@ test('repeated edit with the same source id is applied', () => {
   const id = result.events[0].marker.id;
   result = processIngest(result.state, post(1, [{ ...target, coordinates: { lat: 50.01, lon: 30.01 } }], { isEdit: true }), T + 60_000);
   assert.equal(result.events[0].type, 'marker:update');
-  assert.deepEqual(result.state.markers[id].position, { lat: 50.01, lon: 30.01 });
+  // справжня точка — у fix; маркер на мапі доводиться до неї без стрибка
+  assert.equal(result.state.markers[id].fix.lat, 50.01);
+  assert.equal(result.state.markers[id].fix.lon, 30.01);
 });
 
 test('plain duplicate source is ignored', () => {
@@ -301,9 +303,12 @@ test('серія «курсом на X» → «курсом на Y» одног�
   assert.equal(Object.keys(alive(result.state)).length, 1);
   const m = result.state.markers[id];
   assert.equal(m.destination.label, 'Шпанів');
-  // позиція підтягнута до попередньої точки (Великий Житин)
-  assert.ok(haversineKm(m.position, { lat: 50.68, lon: 26.28 }) < 1);
-  assert.ok(m.speedKmh >= 120 && m.speedKmh <= 220);
+  // ланцюжок (користувач 11.12): маркер не стрибає в попередній пункт, а з поточного місця повертає на новий
+  // і підганяє швидкість, щоб прилетіти туди разом зі справжньою ціллю (вона зараз у Великому Житині)
+  assert.deepEqual(m.chain.map((c) => c.name), ['Забороль', 'Великий Житин', 'Шпанів']);
+  assert.ok(m.cruiseKmh >= 110 && m.cruiseKmh <= 200, 'крейсерська з ланок');
+  const arrive = (haversineKm({ lat: 50.68, lon: 26.28 }, { lat: 50.65, lon: 26.33 }) / m.cruiseKmh) * 3_600_000;
+  assert.ok(haversineKm(positionAt(m, T + 8 * 60_000 + arrive), { lat: 50.65, lon: 26.33 }) < 3, 'прибуває разом зі справжньою');
 });
 
 test('два рядки одного поста з близькими курсами — дві цілі; інший канал — не ланцюг', () => {
@@ -371,7 +376,7 @@ test('загальна карта-знімок: та сама ціль злив�
   result = processIngest(result.state, post(4, [jet(49.82, 28.1)], { channelId: 'strat' }), T + 600_000);
   const left = Object.values(alive(result.state));
   assert.equal(left.length, 2, 'Бердичів злився, Вознесенськ прибраний після двох карт, Чернігів підтверджений текстом лишився');
-  assert.ok(left.some((m) => Math.abs(m.position.lon - 28.1) < 0.05));
+  assert.ok(left.some((m) => Math.abs((m.fix || m.position).lon - 28.1) < 0.05));
   assert.ok(left.some((m) => m.location === 'Чернігів'));
   assert.ok(result.events.some((e) => e.type === 'marker:delete' && e.reason === 'snapshot'));
 });
@@ -401,4 +406,23 @@ test('невідома ціль зливається з відомою і бер
   assert.equal(Object.keys(alive(result.state)).length, 1);
   assert.equal(result.state.markers[id].kind, 'uav');
   assert.equal(result.state.markers[id].type, 'Ударний БпЛА');
+});
+
+test('«Реактивний» уточнений як Герань-5К5 (карта, Філін) — тип моделі, швидкість з повідомлень', () => {
+  let result = processIngest(createState(), post(1, [{ type: 'Реактивний БпЛА', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм' }]), T);
+  const id = Object.keys(result.state.markers)[0];
+  assert.equal(result.state.markers[id].speedKmh, 550);
+  result = processIngest(result.state, post(2, [{ type: 'Реактивний БпЛА «Герань-5К5»', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм', target_id: id }]), T + 60_000);
+  assert.match(result.state.markers[id].type, /5К5/);
+  assert.equal(result.state.markers[id].speedKmh, 550, 'модель з карти швидкість не задає');
+  result = processIngest(result.state, post(3, [{ type: 'Реактивний БпЛА', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм', target_id: id }]), T + 120_000);
+  assert.match(result.state.markers[id].type, /5К5/, 'загальна назва не стирає модель');
+});
+
+test('пост відредаговано на «оновлено ❎» — його ціль закрита', () => {
+  const row = { type: 'БпЛА «Молнія»', mode: 'course', region: 'Херсонська область', target_point: 'Білозерка', destination_coordinates: { lat: 46.63, lon: 32.37 } };
+  let result = processIngest(createState(), post(1, [row]), T);
+  assert.equal(Object.keys(alive(result.state)).length, 1);
+  result = processIngest(result.state, { ...post(1, [row], { isEdit: true }), text: '⚡️ «молнія» ➡️ Білозерка оновлено ❎' }, T + 60_000);
+  assert.equal(Object.keys(alive(result.state)).length, 0);
 });

@@ -70,6 +70,15 @@ export function mapIgnoresOccupied(chatRef) {
   return NATIONAL_MAPS.has(String(chatRef || '').toLowerCase());
 }
 
+/**
+ * Карти, де ціль малюють стрілкою пройденого шляху (Radar_Dnipra, Черкаське небо): ціль — на вістрі,
+ * курс — куди дивиться наконечник (останній відрізок), а не від хвоста до вістря (стрілка буває дугою).
+ */
+const TRAIL_ARROW_MAPS = new Set(['radar_dnipra', 'cherkasy_nebbo']);
+export function mapArrowIsTrail(chatRef) {
+  return TRAIL_ARROW_MAPS.has(String(chatRef || '').toLowerCase());
+}
+
 export function mapProfileFor(chatRef, override = null) {
   if (override) return String(override);
   return MAP_PROFILES[String(chatRef || '').toLowerCase()] || null;

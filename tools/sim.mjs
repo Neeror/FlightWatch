@@ -34,7 +34,7 @@ const trace = args.includes('--trace');
 const { resolveTargets } = await import('../telegram-ingest/resolve-targets.mjs');
 const { resolveTargetSmart } = await import('../telegram-ingest/geo-search.mjs');
 const { regionCentroid } = await import('../telegram-ingest/gazetteer.mjs');
-const { createState, processIngest, processAlarm, serializeContext, serializeMarkers, NEW_TARGET_RE } = await import('../telegram-ingest/marker-tracker.mjs');
+const { createState, processIngest, processAlarm, serializeContext, serializeMarkers, NEW_TARGET_RE, positionAt } = await import('../telegram-ingest/marker-tracker.mjs');
 
 async function resolveName(name, target, near) {
   if (!name) return { ok: false, reason: 'empty-name', name };
@@ -74,6 +74,7 @@ try {
 } catch {}
 
 let state = createState();
+const fixes = new Map();   // --speeds: текстові точки кожної цілі
 const born = new Map();       // id → інформація про ціль
 const timeline = [];
 const far = [];
@@ -87,6 +88,9 @@ for (const { p, at } of items) {
   const hasImages = (p.media || []).some((m) => m.path);
   const context = serializeContext(state, { channelId: hasImages ? '' : String(p.channelId), now: at, limit: hasImages ? 20 : 12 });
   const ai = keepIds ? p.ai : { ...p.ai, targets: (p.ai.targets || []).map((t) => ({ ...t, target_id: null })) };
+  // карти: розмітка з картою (refs + m) потребує саме зображення для привʼязки — беремо файли з media повідомлення
+  const files = (p.media || []).filter((m) => m?.path).map((m) => path.join(root, 'telegram-ingest', m.path));
+  if (files.length) Object.defineProperty(ai, 'imageFiles', { value: files, enumerable: false });
   const resolved = await resolveTargets(ai, p, context, { resolveName });
   const center = p.region ? regionCentroid(p.region) : null;
   for (const t of resolved) for (const [what, c, label] of [['pos', t.coordinates, t.location_name], ['dest', t.destination_coordinates, t.target_point]]) {
@@ -100,7 +104,14 @@ for (const { p, at } of items) {
   if (trace) {
     console.log(`${fmt(at)} ${p.chatRef}/${p.id}${p.replyTo ? ' ↩' + p.replyTo : ''} «${short(p.text, 80)}»`);
     for (const l of result.logs || []) console.log(`     · ${l}`);
+    // --track: де маркер буде через 0/2/4/6 хв (перевірка руху без стрибків і самовільних розворотів)
+    if (args.includes('--track')) for (const ev of result.events) { const m = ev.marker; if (!m?.position) continue; const pts = [0, 2, 4, 6].map((d) => positionAt(m, at + d * 60_000)).filter(Boolean); console.log(`     ↳ ${m.id} курс ${Math.round(m.bearing ?? -1)} ${m.speedKmh} км/год: ${pts.map((q) => q.lat.toFixed(3) + ',' + q.lon.toFixed(3)).join(' → ')}`); }
     for (const ev of result.events) { const m = ev.marker; console.log(`     ${ev.type} ${m?.id || ev.id}${m ? ` ${m.type}×${m.count || 1} @${m.position ? m.position.lat.toFixed(2) + ',' + m.position.lon.toFixed(2) : '—'} ${m.location || ''}→${m.targetPoint || ''}` : ' ' + (ev.reason || '')}`); }
+  }
+  if (args.includes('--speeds')) for (const ev of result.events) {
+    const m = ev.marker; const h = m?.history?.at(-1);
+    if (!h || h.err || h.at !== at || m.approx) continue;
+    const list = fixes.get(m.id) || []; if (!list.length || list.at(-1).at !== h.at) list.push({ lat: h.lat, lon: h.lon, at: h.at, type: m.type, chat: p.chatRef, place: m.location || '' }); fixes.set(m.id, list);
   }
   for (const ev of result.events) {
     const id = ev.marker?.id || ev.id;
@@ -176,5 +187,17 @@ if (!quiet) {
   for (const x of far) console.log('  ' + x);
   const single = markers.filter((m) => m.updates === 0).length;
   console.log(`\nЦілей без жодного оновлення: ${single} з ${markers.length}`);
+}
+if (args.includes('--speeds')) {
+  // швидкість між сусідніми текстовими точками однієї цілі: 3–20 хв і 20+ км (менше — шум назв)
+  const km = (a, b) => 6371 * 2 * Math.asin(Math.sqrt(Math.sin((b.lat - a.lat) * Math.PI / 360) ** 2 + Math.cos(a.lat * Math.PI / 180) * Math.cos(b.lat * Math.PI / 180) * Math.sin((b.lon - a.lon) * Math.PI / 360) ** 2));
+  const by = new Map();
+  for (const [id, list] of fixes) for (let i = 1; i < list.length; i++) {
+    const dt = (list[i].at - list[i - 1].at) / 3_600_000, d = km(list[i - 1], list[i]);
+    if (dt < 3 / 60 || dt > 20 / 60 || d < 20) continue;
+    const v = d / dt; const k = list[i].type; (by.get(k) || by.set(k, []).get(k)).push(Math.round(v));
+    console.log('SPD', k, Math.round(v), 'км/год', Math.round(d) + 'км', Math.round(dt * 60) + 'хв', list[i].chat, list[i - 1].place, '→', list[i].place);
+  }
+  for (const [k, v] of by) { v.sort((a, b) => a - b); console.log('SPEED', k, 'n=' + v.length, 'медіана', v[v.length >> 1], 'p25', v[Math.floor(v.length / 4)], 'p75', v[Math.floor(v.length * 3 / 4)]); }
 }
 if (jsonOut) fs.writeFileSync(jsonOut, JSON.stringify(markers.map((m) => ({ ...m, sources: [...m.sources] })), null, 1));

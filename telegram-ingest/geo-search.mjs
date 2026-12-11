@@ -172,11 +172,28 @@ async function wikipedia(name, region, near) {
  * Розв'язує назву: локально, потім у мережі. Повертає той самий контракт,
  * що й findLocation, плюс method.
  */
+function haversine(a, b) {
+  const r = Math.PI / 180;
+  const x = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lon - a.lon) * r / 2) ** 2;
+  return 12742 * Math.asin(Math.sqrt(Math.min(1, x)));
+}
+
 export async function resolvePlace(name, { region = null, near = null, district = null, community = null, entries = undefined } = {}) {
   const local = findLocation(name, region, entries, { near, district, community });
   if (local.ok) return local;
   if (!enabled) return local;
   if (local.reason !== 'not-found' && local.reason !== 'ambiguous') return local;
+  // Кілька однойменних сіл, і відомо, де ціль: беремо найближче (до 60 км). Онлайн-пошук місця цілі не знає
+  // й повертає довільне з них — «Березівка» за 65 км замість тієї, що на курсі.
+  // лише варіанти в області рядка: інакше «Перегонівка» на Кіровоградщині стає київською, бо якір випадково там
+  const ownVariants = (local.variants || []).filter((v) => region && regionKey(v.region) === regionKey(region));
+  if (local.reason === 'ambiguous' && near && Number.isFinite(near.lat) && ownVariants.length) {
+    const ranked = ownVariants.map((v) => ({ v, d: haversine(near, { lat: v.coords[0], lon: v.coords[1] }) })).sort((x, y) => x.d - y.d);
+    if (ranked[0].d <= 60) {
+      const v = ranked[0].v;
+      return { ok: true, entry: v, coordinates: { lat: v.coords[0], lon: v.coords[1] }, matchedName: String(v.name).replace(/\s*[.(].*$/, '').trim(), method: 'nearest-variant' };
+    }
+  }
 
   const key = `${normalizeName(name)}|${regionKey(region)}`;
   const hit = cached(key);

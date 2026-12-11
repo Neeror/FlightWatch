@@ -173,7 +173,7 @@ function markerPath(marker,dest){
   return dest?[{lat:dest.lat,lon:dest.lon}]:[];
 }
 /** Від бази по ламаній: на кожній точці повертаємо на наступну, після останньої — переліт ≤80 км. */
-function walkPath(anchor,path,travelled,hd,cap=REAL_MAX_OVERSHOOT_KM){
+function walkPath(anchor,path,travelled,hd,cap=REAL_MAX_OVERSHOOT_KM,slow=1){
   let from=anchor,course=hd,left=travelled;
   for(const p of path){
     const d=haversineKm(from,p);
@@ -182,7 +182,7 @@ function walkPath(anchor,path,travelled,hd,cap=REAL_MAX_OVERSHOOT_KM){
     if(left<=d)return{pt:left>0?destPoint(from,course,left):from,course};
     left-=d;from=p;
   }
-  return{pt:left>0?destPoint(from,course,Math.min(cap,left)):from,course};
+  return{pt:left>0?destPoint(from,course,Math.min(cap,left*slow)):from,course};
 }
 function markerTarget(marker){
   const t=markerType(marker.type);
@@ -231,8 +231,43 @@ function syncMarkerTarget(marker){
   if(!tg.lost&&S.sound&&tg.t.role==='msl')beep(tg.t.id==='ball'?520:380);
   return tg;
 }
-function removeMarker(id){ const i=targets.findIndex(t=>t.real&&t.markerId===id); if(i>=0){if(selectedTarget===targets[i])selectedTarget=null;targets.splice(i,1);summaryDirty=true;} markerState.delete(id); }
-function replaceMarkers(markers){ for(const target of targets.filter(t=>t.real)) removeMarker(target.markerId); for(const marker of markers||[]){markerState.set(marker.id,marker);syncMarkerTarget(marker);} summaryDirty=true;renderTargets(true); }
+function removeMarker(id){
+  const own=t=>t.real&&(t.markerId===id||String(t.markerId).startsWith(id+'#'));
+  for(let i=targets.length-1;i>=0;i--){ if(own(targets[i])){ if(selectedTarget===targets[i])selectedTarget=null; markerState.delete(targets[i].markerId); targets.splice(i,1); summaryDirty=true; } }
+  markerState.delete(id);
+}
+/**
+ * «2х», «10х» — кожна ціль групи окремим маркером (1 маркер = 1 ціль): свій значок, своя підказка, свій шлях.
+ * Сервер веде групу однією ціллю з кількістю; тут розводимо її: одна за одною по курсу (~6 км) і трохи врозліт убік,
+ * щоб значки ніколи не лягали в одну точку.
+ */
+const GROUP_SPLIT_MAX=40;
+function shiftKm(p,brg,along,side){
+  if(!p||!Number.isFinite(p.lat)||!Number.isFinite(p.lon))return p;
+  const r=Math.PI/180,b=(brg||0)*r,n=along*Math.cos(b)-side*Math.sin(b),e=along*Math.sin(b)+side*Math.cos(b);
+  return {...p,lat:p.lat+n/111.2,lon:p.lon+e/(111.2*Math.cos(p.lat*r))};
+}
+function expandGroup(marker){
+  const n=Math.min(GROUP_SPLIT_MAX,Math.max(1,Number(marker?.count)||1));
+  if(n<2||marker.status==='deleted'||marker.status==='lost')return [marker];
+  const brg=Number.isFinite(marker.bearing)?marker.bearing:Number.isFinite(marker.iconBearing)?marker.iconBearing:0;
+  const out=[];
+  for(let k=0;k<n;k++){
+    const side=k?(k%2?1:-1)*Math.ceil(k/2)*3:0, along=-6*k;
+    const sh=p=>shiftKm(p,brg,along,side), lane=p=>shiftKm(p,brg,0,side);
+    out.push({...marker,id:k?marker.id+'#'+(k+1):marker.id,groupOf:marker.id,groupSize:n,count:1,
+      pos:sh(marker.pos),position:sh(marker.position),
+      path:Array.isArray(marker.path)?marker.path.map(lane):marker.path,
+      destination:marker.destination?{...lane(marker.destination),label:marker.destination.label}:marker.destination});
+  }
+  return out;
+}
+function applyMarker(marker){
+  const list=expandGroup(marker), keep=new Set(list.map(x=>x.id));
+  for(const t of targets.filter(t=>t.real&&String(t.markerId).startsWith(marker.id+'#')&&!keep.has(t.markerId)))removeMarker(t.markerId);
+  for(const x of list){markerState.set(x.id,x);syncMarkerTarget(x);}
+}
+function replaceMarkers(markers){ for(const target of targets.filter(t=>t.real)) removeMarker(target.markerId); for(const marker of markers||[])applyMarker(marker); summaryDirty=true;renderTargets(true); }
 function connectMarkers(){
   const url=(location.protocol==='https:'?'wss://':'ws://')+location.host+'/api/markers';
   markerSocket=new WebSocket(url);
@@ -246,8 +281,7 @@ function connectMarkers(){
       else if(m.marker){
         if(!m.marker.route&&Array.isArray(m.marker.history))m.marker.route=m.marker.history;
         if(m.marker.serverTime==null)m.marker.serverTime=m.serverTime;
-        markerState.set(m.marker.id,m.marker);
-        syncMarkerTarget(m.marker);
+        applyMarker(m.marker);
         summaryDirty=true;renderTargets(true);
       }
     }catch(error){console.warn('[markers] invalid event',error);}
@@ -908,7 +942,7 @@ function paintTargets(){
   }else{
     const label=tip.querySelector('b');if(label.textContent!==selectedTarget.t.n)label.textContent=selectedTarget.t.n;
     const meta=tip.querySelector('.tt-meta');
-    const speed=selectedTarget.real&&!selectedTarget.still&&selectedTarget.sp>=1?Math.round(selectedTarget.sp)+' км/год':'швидкість невідома';
+    const speed=selectedTarget.real&&!selectedTarget.still&&selectedTarget.sp>=1?Math.round(selectedTarget.marker?.cruiseKmh||selectedTarget.sp)+' км/год':'швидкість невідома';
     const hd=selectedTarget.real&&selectedTarget.vh!=null?selectedTarget.vh:selectedTarget.hd;
     const course=selectedTarget.real&&!selectedTarget.still&&Number.isFinite(hd)?Math.round(hd)+'°':'курс невідомий';
     const parts=[speed,course];
@@ -983,13 +1017,17 @@ function loop(now){
       const ageH=Math.max(0,serverNow()-tg.anchorAt)/3600000;
       const travelled=tg.lost||tg.estimated||tg.still?0:ageH*tg.sp;
       let pt=anchor,course=tg.hd;
-      // Ракета/КАБ на точці призначення — це удар: далі не летить; дрон проскакує небагато.
-      const overCap=tg.t.role==='msl'||tg.t.id==='kab'?2:40;
+      // Ракета/КАБ на точці призначення — це удар: далі не летить.
+      // Дрон після останньої точки летить далі тим самим курсом, доки не мине 15 хв тиші (тоді сервер його прибере).
+      // як на сервері (walk): після пункту вдвічі повільніше і не далі за 25 км, без пункту — 8 км;
+      // інакше маркер відлітає, а нова серверна точка опиняється позаду — і ціль «сама» розвертається
+      const cityPart=/,/.test(String(tg.dest&&tg.dest.label||''));
+      const overCap=(tg.marker&&tg.marker.loiter)||tg.t.id==='fpv'?0:tg.t.role==='msl'||tg.t.id==='kab'||cityPart?2:25;
       if(tg.path&&tg.path.length){
         // По шляху від бази: точка призначення, далі наступні міста; після кінця — переліт ≤80 км.
-        ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd,overCap));
+        ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd,overCap,0.5));
       }else if(travelled>0){
-        pt=destPoint(anchor,tg.hd,Math.min(overCap,travelled));
+        pt=destPoint(anchor,tg.hd,Math.min(overCap,8,travelled));
       }
       const flying=travelled>0;
       const sNow=serverNow();
@@ -1020,12 +1058,15 @@ function loop(now){
         const cruise=tg.sp||(tg.t.sp?tg.t.sp[0]:150);
         const lead=Math.max(1.2,cruise/3600*PURSUIT_LEAD_S);
         const aim=flying?destPoint(axisPt,course,lead):pt;
-        turnTo(bearingTo(cur,aim));
+        // точка позаду (маркер трохи випередив справжню ціль) — не розвертаємось, лише пригальмовуємо, поки вона наздожене
+        const back=Math.abs(((bearingTo(cur,pt)-tg.vh+540)%360)-180)>100&&gap<40;
+        if(!back)turnTo(bearingTo(cur,aim));
         const along=gap*Math.cos(rad(bearingTo(cur,pt)-tg.vh));
-        // відстала — наздоганяє (до ×5), випередила — пригальмовує; без курсу — долітає до точки й зупиняється
-        let kmPerS=cruise/3600*(flying?1+Math.max(-.7,Math.min(4,along/lead)):Math.min(5,.6+gap/lead));
+        // відстала — наздоганяє, випередила — пригальмовує; без курсу — долітає до точки й зупиняється
+        // доганяє плавно (≤×1.6), без ривків: ×5 на реактивному виглядало як телепорт (користувач 11.12)
+        let kmPerS=cruise/3600*(flying?1+Math.max(-.7,Math.min(.6,along/lead)):Math.min(1.6,.6+gap/lead));
         let stepKm=kmPerS*dt/1000;
-        if(!flying)stepKm=Math.min(stepKm,gap);
+        if(!flying)stepKm=back?0:Math.min(stepKm,gap);
         const next=destPoint(cur,tg.vh,stepKm);
         tg.lo=next.lon; tg.la=next.lat;
       }

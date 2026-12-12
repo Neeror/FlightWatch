@@ -30,6 +30,7 @@
     { "id": "flight_watch", "name": "flight_watch", "mode": "all" },
     { "id": "Lutsk_monitor", "name": "Lutsk_monitor", "mode": "all" },
     { "id": "odessapublic", "name": "odessapublic", "mode": "all" },
-    { "id": "eRadarrua", "name": "eRadarrua", "mode": "all" }
+    { "id": "eRadarrua", "name": "eRadarrua", "mode": "all" },
+    { "id": "Kropuvainfo", "name": "Kropuvainfo", "mode": "all" }
   ]
 }

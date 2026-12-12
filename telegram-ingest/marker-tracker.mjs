@@ -2211,6 +2211,24 @@ export function processIngest(inputState, payload, now = Date.now()) {
     }
   }
 
+  // «Залишився 1 від МК на ТОТ»: обласний канал каже, скільки цілей ще в його області — зайві цілі, які вів цей канал
+  // і яких пост не стосується, уже не тут (найдавніше бачені — першими). Повернути можна.
+  const left = String(payload.text || '').match(/^\s*(?:за)?лиш(?:ив|ил)(?:ся|ась|ось|ося)\s+(\d+|один|одна|одне)(?=$|[^\p{L}\d])/iu);
+  if (left && isRegionalSource(payload)) {
+    const n = /^\d+$/.test(left[1]) ? Number(left[1]) : 1;
+    const reg = String(payload.region || '').toLowerCase().trim();
+    const channel = String(payload.channelId ?? '');
+    const kinds = new Set(targets.filter(Boolean).map((t) => kindOf(t)));
+    const mine = liveMarkers(state).filter((m) => String(m.region || '').toLowerCase().trim() === reg && at - (m.lastSeenAt || 0) <= 15 * 60_000
+      && (m.messages || []).some((r) => r.startsWith(channel + ':')) && (!kinds.size || [...kinds].some((k) => kindFits(m.kind, k))));
+    const keep = mine.filter((m) => claimed.has(m.id));
+    const rest = mine.filter((m) => !claimed.has(m.id)).sort((a, b) => (b.lastSeenAt || 0) - (a.lastSeenAt || 0));
+    for (const m of rest.slice(Math.max(0, n - keep.length))) {
+      logs.push(`«залишився ${n}» — ${m.id} removed`);
+      events.push(softDelete(m, 'timeout', now));
+    }
+  }
+
   // Подія знімається на півдорозі (до курсу, місця, кількості) — шлемо клієнтам підсумковий стан цілі.
   for (const e of events) if (e.marker?.id && state.markers[e.marker.id] && e.type !== 'marker:delete') e.marker = structuredClone(state.markers[e.marker.id]);
   return { state, events, logs, nextAlarmAt: nextAlarm(state, now) };

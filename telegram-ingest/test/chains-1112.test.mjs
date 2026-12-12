@@ -466,3 +466,13 @@ test('«Останній на Запоріжжя Ще 2х на Запоріжж�
     ai: { targets: [course(JT, D, 'Запоріжжя', 47.84, 35.14)] } }, T + 300_000));
   assert.equal(live(state).length, 2);
 });
+
+test('«Залишився 1 від МК на ТОТ» — решта цілей, які вів обласний канал, зникає', () => {
+  const over = (name, lat, lon) => ({ type: JT, mode: 'over', count: 1, region: Z, location_name: name, coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'eyes_everywhere_ua', id: 1, region: Z, text: '1 Криничне 1 Кушугум',
+    ai: { targets: [over('Криничне', 47.95, 35.31), over('Кушугум', 47.716, 35.203)] } }, T);
+  assert.equal(live(state).length, 2);
+  ({ state } = processIngest(state, { channelId: 'eyes_everywhere_ua', id: 2, replyTo: 1, region: Z, text: 'Залишився 1 від МК на ТОТ',
+    ai: { targets: [{ ...over('Малокатеринівка', 47.653, 35.258), course: 180 }] } }, T + 60_000));
+  assert.equal(live(state).length, 1);
+});

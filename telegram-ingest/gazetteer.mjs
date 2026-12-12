@@ -122,7 +122,8 @@ function result(entry, method, score = null) {
   const [lat, lon] = entry.coords || [];
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
   // На мапу йде чиста назва, без «(район, громада)» з довідника.
-  const clean = String(entry.name || '').replace(/\s*\(.*$/, '').trim() || entry.name;
+  // (у кількох записах перед дужкою стоїть зайва крапка: «Солоне .(Якимівський район…)»)
+  const clean = String(entry.name || '').replace(/\s*\(.*$/, '').replace(/[\s.]+$/, '').trim() || entry.name;
   return { ok: true, entry, coordinates: { lat, lon }, matchedName: clean, method, score };
 }
 

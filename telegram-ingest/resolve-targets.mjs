@@ -50,9 +50,11 @@ export function modeOf(target) {
 /** Ціль, на повідомлення про яку відповідає цей пост (гілка відповідей обласного каналу). */
 function replyPrevious(context, payload, target = null) {
   if (payload?.replyTo == null || NEW_TARGET_RE.test(String(payload?.text || '')) || parentIsSummary(payload)) return null;
-  const ref = `${payload.channelId ?? ''}:${payload.replyTo}`;
   // З батьківського поста вийшло кілька цілей (карта, зведення) — невідомо, про яку відповідь.
   const kind = target ? kindOfTarget(target) : 'other';
+  // батько без цілі (службове повідомлення посеред гілки) — шукаємо за предками гілки
+  const refs = [payload.replyTo, ...(Array.isArray(payload.threadIds) ? payload.threadIds : [])].map((id) => `${payload.channelId ?? ''}:${id}`);
+  const ref = refs.find((r) => context.some((m) => (m.messages || []).includes(r))) || refs[0];
   const found = context.filter((m) => (m.messages || []).includes(ref) && (!m.kind || m.kind === kind || (m.kind !== 'kab' && kind !== 'kab' && (m.kind === 'other' || kind === 'other'))));
   return found.length === 1 ? found[0] : null;
 }
@@ -266,7 +268,9 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
 
   for (const target of analysis?.targets || []) {
     const replied = !target.target_id && target.mode !== 'clear' ? replyPrevious(context, payload, target) : null;
-    const previous = pickPrevious(context, target) || replied;
+    // «Новий реактивний над Бабуркою»: ціль, що вже стоїть «над Бабуркою», — не вона (за назвою місця id не підставляємо)
+    const saysNewHere = !target.target_id && NEW_TARGET_RE.test(String(payload?.text || ''));
+    const previous = (saysNewHere ? null : pickPrevious(context, target)) || replied;
     const mode = modeOf(target);
     // «Тернопільщина:», «Рівне:» → офіційна назва області: і для пошуку, і для зіставлення серій.
     const region = canonicalRegion(target.region || payload.region || previous?.region) || null;
@@ -314,7 +318,13 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
       }
     }
 
-    const anchor = previous?.position || mapPos || near;
+    // «над Гірманкою → на Андріївку»: тезку пункту шукаємо біля місця, де ціль зараз (Андріївок на Чернігівщині кілька, 12.12)
+    let overAnchor = null;
+    if (!previous?.position && !mapPos && mode !== 'course' && target.location_name && (target.target_point || target.targetPoint)) {
+      const here = await resolveName(target.location_name, { ...target, region }, near, {});
+      if (here?.ok && here.coordinates) overAnchor = here.coordinates;
+    }
+    const anchor = previous?.position || mapPos || overAnchor || near;
     const trusted = Boolean(previous?.position || mapPos);
 
     // Точка призначення і подальші точки маршруту.
@@ -373,8 +383,11 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
 
     // Відповідь у гілці («Далі на Лихачів»), а ціль гілки нам невідома (батьківський пост не розібрано): ціль уже біля пункту
     // батьківського поста («Прямує на Стодоли») — стартує звідти, а не від кордону за 100 км (користувач 12.12)
+    // лише відповідь про одну ціль і не на перелік («1 на Кічкас 1 на Біленьке 1 на Оріхів» — це не місце кожного рядка відповіді)
+    const liveRows = (analysis?.targets || []).filter((t) => t && !isCancelledTarget(t) && modeOf(t) !== 'clear').length;
+    const parentRoster = (String(payload?.parentText || '').match(/(^|[\s.,;])\d+\s*(?:х\s*)?(?:реактив|реакив|шахед|бпла|ударн|молні)/giu) || []).length >= 2;
     if (mode === 'course' && !mapPos && !cleaned.coordinates && !previous && !target.target_id && payload?.replyTo != null
-      && payload?.parentText && cleaned.destination_coordinates) {
+      && payload?.parentText && cleaned.destination_coordinates && liveRows === 1 && !parentRoster) {
       const PLACE_RE = /(?:^|[\s(])(?:на|до|повз|над|біля|в районі|через|від)\s+((?:[А-ЯІЇЄҐ][\p{L}'’ʼ-]+)(?:[\s-][А-ЯІЇЄҐ][\p{L}'’ʼ-]+)?)/gu;
       const names = [...String(payload.parentText).matchAll(PLACE_RE)].map((m) => m[1]).filter((n) => !/щин|ччин|област/iu.test(n));
       for (const name of names.reverse().slice(0, 2)) {
@@ -396,7 +409,10 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     const name = target.location_name || target.location || (!mapPos ? target.from_location : null);
     let placed = null;
     if (name) {
-      const resolved = await resolveName(name, { ...target, region }, anchor, { trusted });
+      // «в районі Лозуватки на Солонцюватку»: з тезок береться та, що ближче до «куди» (ціль летить туди — вона поруч),
+      // а не перша-ліпша в області (три Лозуватки на Кіровоградщині — 48 км і 110 км від Солонцюватки)
+      const near = !mapPos && !previous && cleaned.destination_coordinates ? cleaned.destination_coordinates : anchor;
+      const resolved = await resolveName(name, { ...target, region }, near, { trusted });
       if (resolved?.ok) {
         // Підпис з карти може належати сусідньому селу — довіряємо назві, лише якщо вона біля іконки.
         const agrees = !mapPos || distanceKm(resolved.coordinates, mapPos) <= Math.max(30, 2.5 * (mapError || 0));
@@ -419,6 +435,15 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
       if (cleaned.destination_coordinates) { cleaned.mode = 'course'; cleaned.mentioned = name; delete cleaned.location_name; out.push(cleaned); }
       continue;
     }
+    // «Новий реактивний північніше Городні»: ціль не над самим містом, а за ~10 км у той бік
+    if (!mapPos && name) placed = sideOf(placed, payload?.text, name);
+    // КАБ «з-під Новомихайлівки»: місце пуску — за ЛБЗ. Якщо «звідки» знайшлось на нашому боці (тезка біля Запоріжжя) —
+    // це не воно: старт не ставимо, трекер візьме його з-за лінії фронту
+    const MID = { lat: 49.0, lon: 31.5 };
+    if (kindOfTarget(target) === 'kab' && !target.location_name && !target.location && target.from_location && cleaned.destination_coordinates
+      && distanceKm(placed, MID) < distanceKm(cleaned.destination_coordinates, MID) - 3) {
+      cleaned.mode = 'course'; delete cleaned.location_name; out.push(cleaned); continue;
+    }
     cleaned.coordinates = placed;
     if (mapHead && distanceKm(mapPos || placed, mapHead) > 0.5 && cleaned.course_deg == null) {
       setMapCourse(cleaned, Math.round(bearingDeg(mapPos || placed, mapHead)) % 360, iconOnly);
@@ -436,6 +461,23 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     }
   }
   return mergeSiblingCourses(mergeCourseIntoMap(out), payload?.text);
+}
+
+const SIDES = [['північно-східніше', 45], ['північно-західніше', 315], ['південно-східніше', 135], ['південно-західніше', 225],
+  ['північніше', 0], ['південніше', 180], ['західніше', 270], ['східніше', 90]];
+/** «північніше Городні» → точка за 10 км на північ від Городні; без такого слова — сама точка. */
+export function sideOf(point, text, name) {
+  const t = String(text || '').toLowerCase(), stem = String(name || '').toLowerCase().slice(0, 4);
+  if (!stem || !point) return point;
+  for (const [word, deg] of SIDES) {
+    const i = t.indexOf(word);
+    if (i < 0 || !t.slice(i + word.length, i + word.length + 4 + stem.length + 2).includes(stem)) continue;
+    const r = 10 / 6371, b = deg * Math.PI / 180, la = point.lat * Math.PI / 180, lo = point.lon * Math.PI / 180;
+    const la2 = Math.asin(Math.sin(la) * Math.cos(r) + Math.cos(la) * Math.sin(r) * Math.cos(b));
+    const lo2 = lo + Math.atan2(Math.sin(b) * Math.sin(r) * Math.cos(la), Math.cos(r) - Math.sin(la) * Math.sin(la2));
+    return { lat: +(la2 * 180 / Math.PI).toFixed(5), lon: +(lo2 * 180 / Math.PI).toFixed(5) };
+  }
+  return point;
 }
 
 const typeOf = (t) => String(t?.type || '').toLowerCase();

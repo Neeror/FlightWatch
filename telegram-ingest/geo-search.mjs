@@ -9,6 +9,23 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { findLocation, normalizeName, nearbyNames, regionCentroid } from './gazetteer.mjs';
+import { OSM_PLACES } from './osm-places-data.mjs';
+
+// однойменні села з OSM (у довіднику громад буває лише одне з кількох): назва|область → точки
+let osmNamesakes = null;
+function namesakesOf(name, region) {
+  if (!osmNamesakes) {
+    osmNamesakes = new Map();
+    for (const p of OSM_PLACES) {
+      for (const n of Array.isArray(p[0]) ? p[0].slice(0, 1) : [p[0]]) {
+        const k = normalizeName(n) + '|' + regionKey(p[3]);
+        if (!osmNamesakes.has(k)) osmNamesakes.set(k, []);
+        osmNamesakes.get(k).push({ lat: p[1], lon: p[2], name: n });
+      }
+    }
+  }
+  return osmNamesakes.get(normalizeName(name) + '|' + regionKey(region)) || [];
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CACHE_FILE = process.env.GEO_CACHE_FILE || path.join(__dirname, 'logs', 'geo-cache.json');
@@ -191,6 +208,17 @@ export async function resolvePlace(name, { region = null, near = null, district 
     }
     if (own?.ok) return own;
     return local;
+  }
+  // «в районі Лозуватки на Солонцюватку»: у довіднику громад одна Лозуватка (за 110 км), а в OSM є ще дві — одна за 48 км.
+  // Відомо, біля чого ціль (near), — беремо найближчу тезку в області рядка (до 60 км), якщо вона помітно ближча
+  // (перевірений обласний довідник — Тернувате біля Донеччини 12.12 — тезкою не перебиваємо)
+  if (local.ok && near && Number.isFinite(near.lat) && region && !['major-city', 'regional-verified'].includes(local.method)) {
+    const own = haversine(near, local.coordinates);
+    const best = namesakesOf(String(name).replace(/\s*\(.*$/, '').trim(), region)
+      .map((p) => ({ p, d: haversine(near, p) })).sort((a, b) => a.d - b.d)[0];
+    if (best && best.d <= 60 && best.d + 25 < own) {
+      return { ok: true, entry: { name: best.p.name, coords: [best.p.lat, best.p.lon], region, source: 'osm' }, coordinates: { lat: best.p.lat, lon: best.p.lon }, matchedName: best.p.name, method: 'nearest-osm-namesake' };
+    }
   }
   if (local.ok) return local;
   if (!enabled) return local;

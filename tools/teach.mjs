@@ -101,6 +101,13 @@ if (cmd === 'new') {
     // які текстові канали вже повели далі, — і стане дублями. Старіші — як раніше, «щойно» (інакше одразу зникнуть).
     const nowSec = Math.floor(Date.now() / 1000), own = Number(p.date) || 0;
     const payload = { ...p, date: shifting ? own + shift : (nowSec - own <= 15 * 60 ? own : nowSec - 60), media: [] };
+    // "edit": true — виправлення вже розміченого повідомлення (сервер приймає його як правку, а не відкидає як повтор)
+    // "alias": true — виправлення як окреме повідомлення (службовий id), без прив'язки до цілей, за якими записаний оригінал
+    if (label.alias) Object.assign(payload, { id: Number(p.id) * 100 + 1, replyTo: null, parentId: null, parentText: null, threadIds: [] });
+    // "new": true (лише з alias) — я певен, що це окрема ціль: службовий допис каже трекеру «новий»
+    if (label.alias && label.new) payload.text = 'Новий ' + String(p.text || '');
+    if (label.alias) Object.assign(payload, { id: Number(p.id) * 100 + 10 + (nowSec % 89), date: nowSec - 5 });
+    if (label.edit) Object.assign(payload, { isEdit: true, editedMessageId: p.id, originalMessageId: p.id, text: String(p.text || '') + ' ' });
     const ctx = await context(String(p.channelId));
     const resolved = await resolveTargets(analysis, payload, ctx, {
       resolveName,

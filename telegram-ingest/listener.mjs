@@ -210,6 +210,12 @@ async function saveMedia(message, meta) {
   return saved;
 }
 
+function ancestors(entityId, parent) {
+  const ids = [];
+  let cur = parent;
+  while (cur && cur.replyTo && ids.length < 6) { ids.push(cur.replyTo); cur = tracked.get(key(entityId, cur.replyTo)); }
+  return ids;
+}
 function buildPayload(message, meta, result, extra = {}) {
   return {
     ts: new Date().toISOString(),
@@ -231,6 +237,8 @@ function buildPayload(message, meta, result, extra = {}) {
     parentId: extra.parentId || null,
     parentText: extra.parentText || null,
     parentCategories: extra.parentCategories || null,
+    // предки в гілці (батько батька…): службове повідомлення без цілі посеред гілки не рве ланцюжок
+    threadIds: extra.threadIds || [],
     isEdit: result.kind === "edit",
     editedMessageId: result.kind === "edit" ? message.id : null,
     originalMessageId: result.kind === "edit" ? message.id : null,
@@ -288,6 +296,7 @@ async function handle(evt, { isEdit }) {
         parentId: parent ? rid : null,
         parentText: parent ? parent.text : null,
         parentCategories: parent ? parent.categories : null,
+        threadIds: ancestors(meta.entityId, parent),
         media,
       })
     );
@@ -301,6 +310,7 @@ async function handle(evt, { isEdit }) {
             parentId: parent ? rid : null,
             parentText: parent ? parent.text : null,
             parentCategories: parent ? parent.categories : null,
+        threadIds: ancestors(meta.entityId, parent),
             media: saved,
           }));
         }
@@ -310,6 +320,7 @@ async function handle(evt, { isEdit }) {
         parentId: parent ? rid : null,
         parentText: parent ? parent.text : null,
         parentCategories: parent ? parent.categories : null,
+        threadIds: ancestors(meta.entityId, parent),
         media: [],
       }));
     }
@@ -320,6 +331,7 @@ async function handle(evt, { isEdit }) {
       text: message.text || "",
       mediaId: mediaId(message),
       categories: result.categories?.length ? result.categories : parent?.categories || [],
+      replyTo: rid || null,
     });
     if (parent) parent.ts = Date.now();
   } catch (e) {

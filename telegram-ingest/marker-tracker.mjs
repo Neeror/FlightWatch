@@ -181,7 +181,11 @@ export function messageTime(payload, now) {
   const ms = raw < 1e12 ? raw * 1000 : raw;
   return Math.min(now, Math.max(now - MAX_MESSAGE_LAG_MS, ms));
 }
-function staleConfig(marker) { return TRACKER_CONFIG.stale[marker.kind] || TRACKER_CONFIG.stale.other; }
+function staleConfig(marker) {
+  const c = TRACKER_CONFIG.stale[marker.kind] || TRACKER_CONFIG.stale.other;
+  // FPV летить кілька хвилин (батарея): без нових вісток за 8 хв його вже немає — не висить 15 хв поруч із наступним FPV
+  return shortType(marker) === 'fpv' ? { ...c, lostAfterMs: Math.min(c.lostAfterMs, 8 * 60_000) } : c;
+}
 /**
  * Зведення перелічило N цілей над Україною («1х на Красносільське, 1х на Барбуське»), а ми впізнали менше
  * (Барбуське не знайдено) — не знаємо, котрої з наших бракує: нікого не прибираємо.
@@ -272,7 +276,8 @@ function typeClash(marker, target) {
 function clampSpeed(marker, value) {
   const [min, max] = profileFor(marker);
   // Нижня межа — чверть крейсерської: реактивний, що кружляє над районом, повзе 100 км/год, а не 400.
-  return Math.round(Math.min(max, Math.max(Math.max(40, min * 0.25), value)));
+  // і не вище 100 км/год: будь-який БпЛА може повзти 100 (5К5 теж)
+  return Math.round(Math.min(max, Math.max(Math.min(100, Math.max(40, min * 0.25)), value)));
 }
 function defaultSpeed(marker) { return DEFAULT_SPEED[speedKey(marker)] ?? DEFAULT_SPEED.other; }
 
@@ -280,6 +285,12 @@ function event(type, marker) { return { type, marker: structuredClone(marker) };
 
 /** Повідомлення, з яких зібрана ціль: щоб відповідь «Впав💥» знайшла саме її. */
 function noteMessage(marker, payload, target = null) {
+  // гілки, якими канали ведуть ціль: відповідь і її предки (щоб розрізняти дві паралельні гілки одного каналу)
+  if (payload?.replyTo != null) {
+    const ch = String(payload.channelId ?? '');
+    const refs = [payload.replyTo, ...(Array.isArray(payload.threadIds) ? payload.threadIds : [])].map((id) => `${ch}:${id}`);
+    marker.threadRefs = [...new Set([...(marker.threadRefs || []), ...refs])].slice(-40);
+  }
   // область останнього рядка про ціль («Миколаївщина: →Баштанка» від загального каналу) — навіть коли місце веде обласний
   if (target?.region) marker.rowRegion = { region: String(target.region), at: messageTime(payload, Date.now()) };
   // «→ЧЗВ/Житомирщина»: область, куди ціль піде після пункту (точкою на мапі не стає — пам'ятаємо назвою)
@@ -326,7 +337,9 @@ function isTopLevelTyped(payload) {
   const text = String(payload?.text || '').toLowerCase();
   // Лише пост про одну ціль («Реактивний далі на Х»); зведення «2 в районі Ріпок, 1 біля Славутича» — стан уже відомих цілей.
   return payload?.replyTo == null && TYPE_WORD_RE.test(text) && !/(^|\s)\d+\s?[хx]?\s/u.test(text)
-    && (Array.isArray(payload?.ai?.targets) ? payload.ai.targets.length : 1) <= 1 && !summaryText(text);
+    && (Array.isArray(payload?.ai?.targets) ? payload.ai.targets.length : 1) <= 1 && !summaryText(text)
+    // «Фіксується Реактив на Бородок!» після «Реактива не фіксуємо» — ту саму ціль знову помітили, це не окрема
+    && !/фіксу[єю]ться|знову|з[ʼ'’]?явив|вилі?з/u.test(text);
 }
 function threadLed(marker, channel, at) {
   const by = marker.replyChannel != null ? String(marker.replyChannel) : String(marker.channelId ?? '');
@@ -413,6 +426,9 @@ function latestSummaryRow(state, payload, target, rows, claimed, at) {
 }
 function replyMarker(state, payload, target, rows, claimed, index = 0, at = messageTime(payload, Date.now())) {
   const parent = payload?.replyTo ?? payload?.parentId;
+  // «Пролітає на Сеньківку» у відповідь на «1х на Мохнатин, 1х на Брянщині»: рядок про ту, що заходить ззовні, —
+  // не внутрішня ціль із переліку (Мохнатин), а та, що була за кордоном
+  if (FROM_OUTSIDE_RE.test(String(target?.from_location || ''))) return null;
   if (parent == null) return latestSummaryRow(state, payload, target, rows, claimed, at);
   const text = String(payload?.text || '');
   // «Перший … Другий …» про пару з гілки: перший рядок — та сама група, «другий» тут не нова ціль (її відщепить пізніше)
@@ -420,7 +436,17 @@ function replyMarker(state, payload, target, rows, claimed, index = 0, at = mess
   const pairFirst = index === 0 && pairWording;
   const ref = `${payload.channelId ?? ''}:${parent}`;
   const kind = kindOf(target);
-  const found = recallableMarkers(state).filter((m) => !claimed.has(m.id) && (m.messages || []).includes(ref));
+  let found = recallableMarkers(state).filter((m) => !claimed.has(m.id) && (m.messages || []).includes(ref));
+  // батьківське повідомлення не дало цілі («Далі на Михайлівку» без розмітки, «Дорозвідка») — ідемо вгору гілкою
+  if (!found.length) {
+    for (const up of Array.isArray(payload?.threadIds) ? payload.threadIds : []) {
+      const r = `${payload.channelId ?? ''}:${up}`;
+      const hit = recallableMarkers(state).filter((m) => !claimed.has(m.id) && (m.messages || []).includes(r));
+      if (hit.length) { found = hit; break; }
+      // предок належить зовсім іншій (видаленій) цілі — далі не шукаємо
+      if (Object.values(state.markers).some((m) => (m.messages || []).includes(r))) break;
+    }
+  }
   // «Шахед … + реактивний …» → «Перший на Новопокровку Другий на Марганець»: батьківський пост уже дав дві окремі цілі —
   // «другий» тут одна з них, а не нова (нова — лише відщеплення від групи ×2)
   const pairOfParent = pairWording && index > 0 && recallableMarkers(state).filter((m) => (m.messages || []).includes(ref)).length >= 2;
@@ -584,6 +610,14 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
     // («Пролітає Лукашеве») — це дві різні цілі, хоч і поруч (12.12)
     if (payload?.replyTo != null && threadLed(m, channel, at) && !(m.messages || []).includes(`${channel}:${payload.replyTo}`)
       && Object.values(state.markers).some((o) => o.id !== m.id && (o.messages || []).includes(`${channel}:${payload.replyTo}`))) continue;
+    // …і так само, коли батько гілки сам без цілі («Півколо/ГЕС»): предки цього повідомлення (threadIds) і повідомлення,
+    // якими канал вів ціль, не перетинаються, а ціль канал вів іншою гілкою — це інша ціль (12.12: «Наталівка» і «Бабурка»)
+    if (payload?.replyTo != null && Array.isArray(payload.threadIds) && payload.threadIds.length && payload.threadIds.length < 6) {
+      const anc = new Set([payload.replyTo, ...payload.threadIds].map((id) => `${channel}:${id}`));
+      const own = (m.messages || []).filter((r) => r.startsWith(`${channel}:`));
+      if (own.length && !own.some((r) => anc.has(r)) && (m.threadRefs || []).some((r) => r.startsWith(`${channel}:`))
+        && !(m.threadRefs || []).some((r) => anc.has(r))) continue;
+    }
     // Канал веде цю ціль гілкою відповідей, а тут окремий пост з типом цілі — інша ціль.
     // Окремий пост із точним місцем за 15 км від цілі гілки — це вона ж (канал просто не відповів у гілку).
     // …або саме в пункті, куди гілка її щойно вела («На Краснопілля» → окремий пост «Краснопілля/Шевчік/Тополя/ЮМЗ»)
@@ -611,7 +645,9 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
       // …але щойно (≤6 хв) поставлена з рядка зведення загального каналу «Дніпропетровщина: →Томаківка» (старт — здогад від фронту),
       // а обласний за 2 хв: «Новий реактивний повз Новопокровку» (29 км за Томаківкою) — це вона, «новий» лише для області
       const guessed = !m.speedMeasured && at - (m.createdAt || 0) <= 6 * 60_000 && target?.region && oblastKey(m.region) === oblastKey(target.region);
-      if (dest && haversineKm(dest, position) > (pastDest ? (guessed ? 35 : 15) : Math.max(30, span * 0.5))) continue;
+      // обласний рядок летить у той самий пункт («1 Любеч-Славутич», а загальний вів «→Славутич» здогадом з іншого боку) — та сама ціль
+      const sameDestName = sameName(target?.target_point || target?.targetPoint, m.destination?.label);
+      if (dest && haversineKm(dest, position) > (sameDestName ? 40 : pastDest ? (guessed ? 35 : 15) : Math.max(30, span * 0.5))) continue;
     }
     const here = guessAt(m, at) || m.position;
     // стара база (точка останнього оновлення) — лише з штрафом за пройдене відтоді: ціль, що вже відлетіла на 20 км,
@@ -670,7 +706,9 @@ export const NORTH_BORDER = Object.freeze([
   { lat: 50.429, lon: 35.471 }, // Велика Писарівка
   { lat: 50.334, lon: 36.185 }, // Козача Лопань
   { lat: 50.287, lon: 36.936 }, // Вовчанськ
-  { lat: 50.065, lon: 37.385 }, // Великий Бурлук
+  // Великий Бурлук лежить за ~20 км від кордону: лінія через нього проходила південніше Приколотного (КАБ «від кордону» летів на північ)
+  { lat: 50.225, lon: 37.36 }, // кордон біля Приколотного
+  { lat: 50.06, lon: 37.70 }, // кордон східніше Великого Бурлука
   { lat: 49.852, lon: 37.671 }, // Дворічна
 ]);
 const BORDER_START_KM = 120;
@@ -693,10 +731,17 @@ function nearestOnLine(line, p) {
 }
 /** «Молнія», FPV: запускають з-за ЛБЗ або з-за кордону — стартують з найближчої точки фронту чи кордону (користувач 11.12). */
 export function frontStart(destination, { frontFirst = false } = {}) {
-  const a = nearestOnLine(FRONT_LINE, destination), b = nearestOnLine(NORTH_BORDER, destination);
+  // старт — з боку ворога: точка лінії має бути далі від середини України, ніж сам пункт (груба лінія фронту
+  // проходить південніше Приколотного — звідти КАБ «летів би» з нашого тилу на Росію)
+  const MID = { lat: 49.0, lon: 31.5 }, own = haversineKm(destination, MID);
+  const outward = (c) => c && haversineKm(c.point, MID) >= own - 1 ? c : null;
+  const a = outward(nearestOnLine(FRONT_LINE, destination)), b = outward(nearestOnLine(NORTH_BORDER, destination));
   // КАБ скидають з-за ЛБЗ (на Ізюм — з Донеччини/Луганщини), від кордону — лише якщо фронт далеко
-  const best = frontFirst && a && a.km > 1 && a.km <= 120 ? a : [a, b].filter(Boolean).sort((x, y) => x.km - y.km)[0];
-  return best && best.km > 1 && best.km <= 120 ? best.point : null;
+  // …але біля самого кордону з Бєлгородщиною (Козача Лопань за 3 км) — з-за кордону, а не з фронту за 60 км
+  const best = frontFirst && a && a.km > 1 && a.km <= 120 && !(b && b.km + 30 < a.km) ? a : [a, b].filter(Boolean).sort((x, y) => x.km - y.km)[0];
+  // пункт на самому кордоні (до лінії ≤1 км): пуск — за кілька км з того боку
+  if (best && best.km <= 1) return destinationPoint(destination, initialBearing(MID, destination), 8);
+  return best && best.km <= 120 ? best.point : null;
 }
 /** Найближча до точки точка кордону (по відрізках між прикордонними пунктами). */
 function nearestBorderPoint(p, score = (q) => haversineKm(q, p)) {
@@ -959,10 +1004,19 @@ const REGION_SUMMARY_RE = /наразі в області|загальна по 
 function rosterText(payload) {
   const text = String(payload?.text || '');
   if (/\+|(^|\s)ще\s|нов(ий|і|а)\b|черг|додатков/iu.test(text)) return false;
-  const rows = text.match(/(^|[\s.,;])\d+\s*(?:х\s*)?(?:реактив|реакив|шахед|бпла|ударн|молні)/giu) || [];
+  let rows = text.match(/(^|[\s.,;])\d+\s*(?:х\s*)?(?:реактив|реакив|шахед|бпла|ударн|молні)/giu) || [];
+  // «реактив кічкас реактив на марганець реактив улянівка» (міський канал без цифр): слово типу повторене перед кожним
+  // місцем — це теж перелік усіх цілей над містом зараз (а «реактив: бородок богатирівка» — маршрут однієї)
+  // «1 Бородок 1 ГЕС», «1 Великий Луг 1 Сонячне» (міський канал, теж у гілці): «1» перед кожним місцем — перелік
+  const lead = text.match(/(^|[\s.,;])1\s+(?=[\p{Lu}\p{Ll}])(?!(?:х|x|од|хв|км)\b)/gu) || [];
+  if (rows.length < 2 && lead.length >= 2 && /^\s*1\s+\S/u.test(text)) rows = lead;
+  if (rows.length < 2 && payload?.replyTo == null) {
+    const bare = text.match(/(^|[\s.,;])(?:реактив|реакив|шахед|бпла|ударн|молні)[\p{L}]*(?=\s+(?:на\s+|тот\s+)?[\p{L}\d])/giu) || [];
+    if (bare.length >= 2) rows = bare;
+  }
   // відповідь теж буває повним переліком («1 реактивний на Володимирівське 1 на Біленьке 1 на Малі Щербаки» у гілці) —
   // якщо текст починається з рядка переліку; інакше відповідь — про одну ціль гілки
-  if (payload?.replyTo != null && !(rows.length >= 2 && /^\s*\d+\s*(?:х\s*)?(?:реактив|реакив|шахед|бпла|ударн|молні)/iu.test(text))) return false;
+  if (payload?.replyTo != null && !(rows.length >= 2 && /^\s*\d+\s*(?:х\s*)?(?:реактив|реакив|шахед|бпла|ударн|молні|[\p{Lu}\p{Ll}])/iu.test(text))) return false;
   return rows.length >= 2 && (payload?.ai?.targets || []).filter((t) => t && !isClearStatus(t)).length >= 2;
 }
 const regionSummary = (payload) => isRegionalSource(payload) && (REGION_SUMMARY_RE.test(String(payload?.text || '')) || rosterText(payload));
@@ -1026,7 +1080,8 @@ function blendSpeed(marker, measured) {
   // Тримаємо біля типової для моделі (±25%) і зсуваємо потроху.
   const base = defaultSpeed(marker);
   const [lo, hi] = profileFor(marker);
-  const m = Math.min(hi, Math.max(lo, measured));
+  // будь-який БпЛА може йти й 100 км/год (кружляє, зустрічний вітер, обходить ППО) — нижня межа не вище 100
+  const m = Math.min(hi, Math.max(Math.min(lo, 100), measured));
   // нове вимірювання важить 40%: одне запізніле повідомлення не розганяє ціль
   return (marker.speedKmh || base) * 0.6 + m * 0.4;
 }
@@ -1065,8 +1120,10 @@ function applyFix(marker, position, publishedAt, source, explicitSpeed, explicit
   const measured = speedFrom(previous, position, publishedAt, marker, errKm);
   const wanted = Number(explicitSpeed);
   const speed = Number.isFinite(wanted) && wanted > 0 ? wanted
-    : measured != null ? blendSpeed(marker, measured) : (marker.speedKmh ?? defaultSpeed(marker));
+    : measured != null ? blendSpeed({ ...marker, speedKmh: marker.cruiseKmh || marker.speedKmh }, measured) : (marker.cruiseKmh || marker.speedKmh || defaultSpeed(marker));
   marker.speedKmh = clampSpeed(marker, speed);
+  // нова оцінка крейсерської (виміряна чи явна) — далі від неї
+  marker.cruiseKmh = marker.speedKmh;
   if (measured != null) marker.speedMeasured = true;
   const bearing = Number.isFinite(Number(explicitBearing))
     ? (Number(explicitBearing) + 360) % 360
@@ -1156,7 +1213,9 @@ function freshFix(marker, at) {
   return Number.isFinite(brg) && km > 0.5 ? destinationPoint(f, brg, km) : { lat: f.lat, lon: f.lon };
 }
 function glideTo(marker, shown, fix, at, errKm = 0) {
-  const cruise = marker.speedKmh || defaultSpeed(marker);
+  // поточна швидкість буває тимчасово знижена (маркер попереду справжньої цілі «чекає» її) — крейсерською її не робимо,
+  // інакше кожна наступна точка ще раз множить на 0.3 і реактивний повзе 150 км/год (12.12, Кувечичі–Жукотки)
+  const cruise = (marker.cruiseKmh && !(marker.speedKmh >= marker.cruiseKmh) ? marker.cruiseKmh : marker.speedKmh) || defaultSpeed(marker);
   marker.cruiseKmh = cruise;
   marker.fix = { lat: fix.lat, lon: fix.lon, at };
   marker.rejoin = null;
@@ -1876,6 +1935,38 @@ export function processIngest(inputState, payload, now = Date.now()) {
           logs.push(`oblast course ${marker.id}: midpoint behind — to oblast centre`);
         }
       }
+      // Без самовільних розворотів: новий пост «курсом на Малин» не розвертає на 170° ціль, що біля Лугин летить на Олевськ
+      // (за 100+ км). Розворот приймаємо лише від гілки цієї цілі, її id чи повного переліку; інакше — це інша ціль
+      // (виняток — «→Сміла з Полтавщини»: канал сам каже, що ціль приходить з області, де її вели)
+      const handover = target.from_location && oblastKey(target.from_location) === oblastKey(marker?.region);
+      // «Виліз реактивний на Аеропорт», «Фіксується…» — ціль знову помітили після втрати: вона могла розвернутись будь-куди
+      const reacquired = /вилі?з|фіксу[єю]ться|з[ʼ'’]?явив|знову/iu.test(String(payload?.text || ''));
+      if (marker && marker !== byId && !viaReply && !reserved.has(target) && destination && !handover && !reacquired) {
+        const here = guessAt(marker, at) || marker.position, h = headingFor(marker, at);
+        const off = here && Number.isFinite(h) ? angleDiff(h, initialBearing(here, destination)) : 0;
+        if (here && haversineKm(here, destination) > 40 && off > 100) {
+          logs.push(`turn ${Math.round(off)}° to ${target.target_point || ''} — not ${marker.id}`);
+          marker = null; chained = false; catchUp = null;
+        }
+      }
+      // «На Білокоровичі» → у відповідь «А цей на Олевськ»: пара ×2 розходиться — «цей/інший/другий» з іншим пунктом
+      // відщеплює одну ціль з групи, а не розвертає всю пару
+      if (marker && (marker.count || 1) > parseCount(target.count) && destination && marker.destination
+        && haversineKm(normalizePosition(marker.destination) || marker.destination, destination) > 10
+        && /(^|[^\p{L}])(а\s+)?(цей|ця|інш(ий|а)|друг(ий|а))(?=$|[^\p{L}])/iu.test(String(payload?.text || ''))) {
+        const group = marker;
+        marker = ensureMarker(state, payload, target, { ...(guessAt(group, at) || group.position) }, at);
+        marker.approx = Boolean(group.approx);
+        marker.estimated = false;
+        marker.speedKmh = group.speedKmh;
+        group.count = (group.count || 1) - parseCount(target.count);
+        group.updatedAt = now;
+        events.push(event('marker:update', group));
+        events.push(event('marker:create', marker));
+        logs.push(`split ${group.id} → ${marker.id}`);
+        marker.splitOf = group.id; group.splitInto = [...(group.splitInto || []), marker.id];
+        chained = false; catchUp = null;
+      }
       if (!marker) {
         if (!destination) { logs.push(`course without destination: ${source}`); continue; }
         // Загальний канал запізнився: обласний щойно (до 6 хв) закрив ціль там («Охтирка — чути вибух»), а тут «→Охтирка» — не воскрешаємо
@@ -1935,12 +2026,14 @@ export function processIngest(inputState, payload, now = Date.now()) {
         if (!entering && start) {
           const kind = kindOf(target);
           const fresh = saysNew(payload, target);
+          // «Далі на Дроздовицю» у гілці, чий початок загубився: ціль уже летить — шукаємо й біля пункту, а не лише біля здогаданого старту
+          const goesOn = payload?.replyTo != null && /^\s*(далі|продовжу|рухається|тепер)/iu.test(String(payload?.text || ''));
           const near = liveMarkers(state).filter((m) => !claimed.has(m.id) && kindFits(m.kind, kind) && !typeClash(m, target)
             && !(fresh && String(m.channelId ?? '') === String(payload.channelId ?? ''))
             && at - m.lastSeenAt <= 15 * 60_000 && (m.count || 1) === parseCount(target.count)
             && !(payload?.replyTo != null && threadLed(m, String(payload.channelId ?? ''), at))
             && !(isTopLevelTyped(payload) && threadLed(m, String(payload.channelId ?? ''), at))
-            && (() => { const p = guessAt(m, at) || m.position; if (!p || haversineKm(p, start) > 25) return false;
+            && (() => { const p = guessAt(m, at) || m.position; if (!p || (haversineKm(p, start) > 25 && !(goesOn && haversineKm(p, destination) <= 30))) return false;
               const h = headingFor(m, at); return !Number.isFinite(h) || angleDiff(h, initialBearing(p, destination)) <= 60 || haversineKm(p, destination) < 5; })());
           if (near.length === 1) {
             marker = near[0];
@@ -2083,6 +2176,25 @@ export function processIngest(inputState, payload, now = Date.now()) {
         const here = positionAt(marker, at);
         if (here) { marker.position = here; marker.t0 = at; marker.rejoin = null; }
       }
+      // той самий пункт ще раз («→Пологи» повтором чи правкою), а ціль його вже пролетіла — не розвертаємо назад (12.12)
+      const oldDest = normalizePosition(marker.destination);
+      if (destination && oldDest && haversineKm(oldDest, destination) <= 3 && !Number.isFinite(Number(explicitBearing))
+        && marker.position && Number.isFinite(marker.bearing) && haversineKm(marker.position, destination) >= 3
+        && angleDiff(marker.bearing, initialBearing(marker.position, destination)) > 100) {
+        logs.push(`course repeat ${marker.id}: already past ${target.target_point || "?"} — keep heading`);
+        // пункт пройдено: база — де маркер зараз, до пункту назад не ведемо (holdDest), летить своїм курсом
+        const hereNow = guessAt(marker, at) || marker.position;
+        if (hereNow) { marker.position = { lat: hereNow.lat, lon: hereNow.lon }; marker.t0 = at; }
+        marker.holdDest = { lat: oldDest.lat, lon: oldDest.lon };
+        marker.rejoin = null;
+        revive(marker, at);
+        marker.lastSeenAt = Math.max(marker.lastSeenAt || 0, at);
+        marker.updatedAt = now;
+        noteMessage(marker, payload, target);
+        claimed.add(marker.id);
+        events.push(event('marker:update', marker));
+        continue;
+      }
       marker.destination = destination
         ? { ...destination, label: target.target_point || target.targetPoint || null }
         : marker.destination;
@@ -2213,10 +2325,18 @@ export function processIngest(inputState, payload, now = Date.now()) {
     if (keepLead) {
       // загальний канал про ціль, яку веде обласний: місце й курс не чіпаємо
     } else if (destination) {
+      const prevDest = normalizePosition(marker.destination);
       marker.destination = { ...destination, label: target.target_point || target.targetPoint || null };
       marker.targetPoint = target.target_point || target.targetPoint || marker.targetPoint;
       marker.waypoints = waypoints;
       marker.courseAt = at;
+      // «від Іршанська в сторону Черняхова»: доганяння до точки (glideTo) рахувалось ще зі старим пунктом —
+      // перераховуємо з новим, інакше маркер летить старим курсом повз новий пункт (12.12)
+      if (marker.fix?.at === at && (!prevDest || haversineKm(prevDest, destination) > 3) && marker.position
+        && haversineKm(marker.position, marker.fix) > 1) {
+        glideTo(marker, { ...marker.position }, { lat: marker.fix.lat, lon: marker.fix.lon }, at, errKm);
+        if (!marker.rejoin && !marker.holdDest && haversineKm(marker.fix, destination) > 3) marker.rejoin = { lat: marker.fix.lat, lon: marker.fix.lon };
+      }
     } else if (target.target_point || target.targetPoint) {
       const text = target.target_point || target.targetPoint;
       marker.targetPoint = text;
@@ -2282,8 +2402,13 @@ export function processIngest(inputState, payload, now = Date.now()) {
   if (regionSummary(payload) && !/не відстежу|інші|решта/iu.test(String(payload.text || ''))
     && (claimed.size || abroadOnly(payload)) && summaryCovered(payload, claimed, state)) {
     const region = String(payload.region || '').toLowerCase().trim();
+    // міський канал («1 Бородок 1 ГЕС» — усі в межах міста) перелічує лише цілі над містом: дрон за 60+ км від них
+    // (на Пологи з Донеччини) у такому переліку й не мав бути (12.12)
+    const listed = [...claimed].map((id) => state.markers[id]?.position).filter(Boolean);
+    const local = listed.length >= 2 && listed.every((p) => listed.every((q) => haversineKm(p, q) <= 40));
     for (const m of liveMarkers(state)) {
       if (claimed.has(m.id) || String(m.region || '').toLowerCase().trim() !== region) continue;
+      if (local && listed.every((p) => haversineKm(p, m.position) > 50)) continue;
       // щойно писав про ціль ІНШИЙ обласний канал — не чіпаємо (загальний канал обласному зведенню не указ); попереднє зведення цього ж каналу (щохвилини) — не захист
       const lastRef = String((m.messages || []).at(-1) || '');
       const byThisChannel = lastRef.startsWith(`${payload.channelId ?? ''}:`);
@@ -2353,8 +2478,13 @@ export function processIngest(inputState, payload, now = Date.now()) {
       fresh.chain = [...(old.chain || []), ...(fresh.chain || [])].slice(-30);
       // нова щойно зʼявилась (від кордону чи на підльоті) — насправді це стара: продовжує з того місця, де стара зараз
       const fd = fresh.destination ? normalizePosition(fresh.destination) : null;
-      fresh.position = { lat: op.lat, lon: op.lon }; fresh.t0 = at; fresh.rejoin = null;
-      if (fd) fresh.bearing = initialBearing(op, fd);
+      // канал назвав, де вона зараз («в районі Лозуватки»), — це місце вірніше за здогад, де мала б бути стара:
+      // не тягнемо ціль назад за десятки км (там лишилась би поруч із чужою ціллю)
+      const placed = fresh.location && !fresh.estimated && !fresh.approx && d > 25;
+      if (!placed) {
+        fresh.position = { lat: op.lat, lon: op.lon }; fresh.t0 = at; fresh.rejoin = null;
+        if (fd) fresh.bearing = initialBearing(op, fd);
+      }
       if (old.cruiseKmh || old.speedKmh) fresh.speedKmh = clampSpeed(fresh, old.cruiseKmh || old.speedKmh);
       logs.push(`cross-oblast chain ${old.id} → ${fresh.id}`);
       events.push(softDelete(old, 'merged', now));
@@ -2460,7 +2590,9 @@ function leftUkraine(marker, now) {
 export function processAlarm(inputState, now = Date.now()) {
   const state = structuredClone(inputState || createState()), events = [];
   for (const marker of Object.values(state.markers)) {
-    if (leftUkraine(marker, now)) { events.push(softDelete(marker, 'cancelled', now)); continue; }
+    // дійшла до кордону й летить назовні — ховаємо, але як «зникла за часом»: на Чернігівщині цілі йдуть уздовж кордону
+    // з Білоруссю й повертаються («Олешня» → «1х на Великий Зліїв»), тож перелік/гілка мають знайти саме її
+    if (leftUkraine(marker, now)) { events.push(softDelete(marker, 'timeout', now)); continue; }
     if (isDeleted(marker)) {
       // остаточне видалення після 10 хв «кошика»
       if (now - (marker.deletedAt || 0) >= TRACKER_CONFIG.softDeleteMs) delete state.markers[marker.id];

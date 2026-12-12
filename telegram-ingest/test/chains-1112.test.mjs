@@ -702,3 +702,187 @@ test('типовий маршрут: після Славутича ціль ле
   assert.equal(corridorBearing({ lat: 47.84, lon: 35.14 }, 90), null, 'Запоріжжя — не на коридорі');
   assert.equal(corridorBearing({ lat: 51.52, lon: 30.75 }, 40), null, 'летить проти коридору — не чіпаємо');
 });
+
+// ── вечір 12.12: дублі, що лишались після типових маршрутів ──
+
+test('«Матвіївка» у гілці, де попереднє повідомлення без цілі («Далі на Михайлівку»), — та сама ціль за предком гілки', () => {
+  const at = Date.parse('2026-12-12T00:45:00Z');
+  let { state } = processIngest(createState(), { channelId: 'eeu', id: 200414, region: Z, text: 'Кічкас на Люцерну',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Z, location_name: 'Кічкас', coordinates: { lat: 47.89, lon: 35.15 },
+      target_point: 'Люцерна', destination_coordinates: { lat: 47.92, lon: 35.21 } }] } }, at);
+  ({ state } = processIngest(state, { channelId: 'eeu', id: 200416, replyTo: 200415, threadIds: [200414], region: Z, text: 'Матвіївка',
+    ai: { targets: [course(JT, Z, 'Матвіївка', 47.93, 35.30)] } }, at + 2 * 60_000));
+  assert.equal(live(state).length, 1, 'нової цілі немає');
+  assert.equal(live(state)[0].destination?.label, 'Матвіївка');
+});
+
+test('FPV без нових вісток зникає за 8 хв, а не висить 15 поруч із наступним FPV', () => {
+  const at = Date.parse('2026-12-12T10:16:00Z');
+  const { state } = processIngest(createState(), { channelId: 'eeu', id: 1, region: Z, text: 'Хортицький фпв',
+    ai: { targets: [{ type: 'FPV', mode: 'over', count: 1, region: Z, location_name: 'Хортиця', coordinates: { lat: 47.82, lon: 35.10 } }] } }, at);
+  assert.equal(live(processAlarm(state, at + 7 * 60_000).state).length, 1);
+  assert.equal(live(processAlarm(state, at + 9 * 60_000).state).length, 0);
+});
+
+test('«в районі Лозуватки на Солонцюватку»: з тезок — та Лозуватка, що біля Солонцюватки', async () => {
+  const { resolveTargetSmart } = await import('../geo-search.mjs');
+  const r = await resolveTargetSmart({ location_name: 'Лозуватка', region: 'Кіровоградська область' }, { near: { lat: 47.989, lon: 32.306 } });
+  assert.ok(r.ok);
+  assert.ok(haversineKm(r.coordinates, { lat: 47.989, lon: 32.306 }) < 30, 'поруч із Солонцюваткою: ' + JSON.stringify(r.coordinates));
+});
+
+test('«північніше Городні» — точка на ~10 км північніше, а не в самій Городні', async () => {
+  const { sideOf } = await import('../resolve-targets.mjs');
+  const p = sideOf({ lat: 51.89, lon: 31.59 }, 'Новий реактивний північніше Городні.', 'Городня');
+  assert.ok(p.lat > 51.97 && p.lat < 51.99 && Math.abs(p.lon - 31.59) < 0.01);
+  assert.deepEqual(sideOf({ lat: 51.89, lon: 31.59 }, 'Реактивний над Городнею', 'Городня'), { lat: 51.89, lon: 31.59 });
+});
+
+test('ланцюжок між областями не тягне назад ціль, чиє місце канал назвав («в районі Лозуватки»)', () => {
+  const at = Date.parse('2026-12-12T10:55:00Z'), KR = 'Кіровоградська область';
+  let { state } = processIngest(createState(), { channelId: 'kh', id: 1, region: 'Херсонська область', text: 'реактивний курсом на північ',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: 'Херсонська область', location_name: 'Нововоронцовка', coordinates: { lat: 47.40, lon: 32.25 }, course_deg: 5 }] } }, at);
+  ({ state } = processIngest(state, { channelId: 'kr', id: 2614, region: KR, text: 'Реактивний в районі Лозуватки на Солонцюватку',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: KR, location_name: 'Лозуватка', coordinates: { lat: 48.159, lon: 32.377 },
+      target_point: 'Солонцюватка', destination_coordinates: { lat: 47.989, lon: 32.306 } }] } }, at + 15 * 60_000));
+  const m = live(state).find((x) => x.location === 'Лозуватка');
+  assert.ok(m);
+  assert.ok(haversineKm(positionAt(m, at + 15 * 60_000), { lat: 48.159, lon: 32.377 }) < 3, 'стоїть у Лозуватці');
+});
+
+// ── живий вечір 12.12 (друга половина) ──
+
+test('будь-який БпЛА може летіти й 100 км/год: виміряна мала швидкість не підтягується до 300–400', async () => {
+  const at = Date.parse('2026-12-12T19:00:00Z');
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 1, region: 'Чернігівська область', text: 'Пролітає на Лемешівку',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: 'Чернігівська область', location_name: 'Сеньківка', coordinates: { lat: 52.087, lon: 31.776 } }] } }, at);
+  ({ state } = processIngest(state, { channelId: 'rc', id: 2, replyTo: 1, region: 'Чернігівська область', text: 'Над Лемешівкою',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: 'Чернігівська область', location_name: 'Лемешівка', coordinates: { lat: 51.99, lon: 31.62 } }] } }, at + 9 * 60_000));
+  const m = live(state)[0];
+  assert.ok((m.cruiseKmh || m.speedKmh) < 400, 'повільна ціль лишається повільною: ' + (m.cruiseKmh || m.speedKmh));
+});
+
+test('«реактив кічкас реактив на марганець реактив улянівка» без цифр — перелік тих самих цілей міста, а не нові', () => {
+  const at = Date.parse('2026-12-12T19:10:00Z');
+  const over = (name, lat, lon) => ({ type: JT, mode: 'over', count: 1, region: Z, location_name: name, coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'eeu', id: 201388, region: Z, text: 'реактив вільноуланівське реактив матвіївка реактив нове Запоріжжя',
+    ai: { targets: [over('Вільноуланівське', 47.96, 35.19), over('Матвіївка', 47.91, 35.31), over('Нове Запоріжжя', 47.80, 34.98)] } }, at);
+  ({ state } = processIngest(state, { channelId: 'eeu', id: 201395, region: Z, text: 'реактив кічкас реактив на марганець реактив улянівка',
+    ai: { targets: [over('Кічкас', 47.89, 35.15), course(JT, Z, 'Марганець', 47.64, 34.63), over('Улянівка', 48.047, 35.141)] } }, at + 2 * 60_000));
+  assert.equal(live(state).length, 3);
+});
+
+test('«Пролітає на Сеньківку» у відповідь на «1х на Мохнатин, 1х на Брянщині» (звідки — Брянщина) — нова ціль, а не розворот тієї, що на Мохнатин', () => {
+  const at = Date.parse('2026-12-12T19:10:00Z'), CH = 'Чернігівська область';
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 42529, region: CH, text: 'Станом на 21:10: - 1х реактивний на Мохнатин - 1х реактивний на Брянщині',
+    ai: { targets: [course(JT, CH, 'Мохнатин', 51.62, 31.13)] } }, at);
+  const first = live(state)[0].id;
+  ({ state } = processIngest(state, { channelId: 'rc', id: 42533, replyTo: 42529, region: CH, text: 'Пролітає на Сеньківку.',
+    ai: { targets: [course(JT, CH, 'Сеньківка', 52.087, 31.776, { from_location: 'Брянщина' })] } }, at + 4 * 60_000));
+  assert.equal(live(state).length, 2);
+  assert.equal(state.markers[first].destination.label, 'Мохнатин');
+});
+
+test('новий пост «курсом на Малин» не розвертає на 170° ціль, що біля Лугин летить на Олевськ', () => {
+  const at = Date.parse('2026-12-12T19:20:00Z'), ZH = 'Житомирська область';
+  let { state } = processIngest(createState(), { channelId: 'ad', id: 1, region: ZH, text: 'Лугини і далі Олевськ',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: ZH, location_name: 'Лугини', coordinates: { lat: 51.08, lon: 28.40 }, target_point: 'Олевськ', destination_coordinates: { lat: 51.21, lon: 27.65 } }] } }, at);
+  ({ state } = processIngest(state, { channelId: 'ad', id: 2, region: ZH, text: '1×РБпЛА курсом на Малин',
+    ai: { targets: [course(JT, ZH, 'Малин', 50.77, 29.26)] } }, at + 8 * 60_000));
+  assert.equal(live(state).length, 2);
+  assert.ok(live(state).some((m) => m.destination.label === 'Олевськ'));
+});
+
+test('КАБ стартує з боку ворога: Приколотне — від кордону на півночі, Козача Лопань — з-за кордону, Запоріжжя — з-за ЛБЗ на півдні', async () => {
+  const { frontStart } = await import('../marker-tracker.mjs');
+  const pr = frontStart({ lat: 50.1556, lon: 37.3117 }, { frontFirst: true });
+  assert.ok(pr.lat > 50.16, 'північніше Приколотного: ' + JSON.stringify(pr));
+  const kl = frontStart({ lat: 50.33, lon: 36.21 }, { frontFirst: true });
+  assert.ok(kl.lat > 50.33 && haversineKm(kl, { lat: 50.33, lon: 36.21 }) < 15, 'Козача Лопань: ' + JSON.stringify(kl));
+  const zp = frontStart({ lat: 47.84, lon: 35.14 }, { frontFirst: true });
+  assert.ok(zp.lat < 47.7, 'Запоріжжя: ' + JSON.stringify(zp));
+});
+
+test('дві паралельні гілки одного каналу («…→ Наталівка» і «…→ Бабурка», батьки без цілей) — дві цілі, а не одна', () => {
+  const at = Date.parse('2026-12-12T20:01:00Z');
+  const over = (name, lat, lon) => ({ type: JT, mode: 'over', count: 1, region: Z, location_name: name, coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'eeu', id: 201508, replyTo: 201507, threadIds: [201504], region: Z, text: 'Наталівка',
+    ai: { targets: [over('Наталівка', 47.84, 35.34)] } }, at);
+  ({ state } = processIngest(state, { channelId: 'eeu', id: 201512, replyTo: 201510, threadIds: [201509, 201506, 201505, 201503], region: Z, text: 'Бабурка',
+    ai: { targets: [over('Запоріжжя, Бабурка', 47.82, 35.04)] } }, at + 60_000));
+  assert.equal(live(state).length, 2);
+});
+
+test('«Новий реактивний над Бабуркою» — не та ціль, що вже стоїть «над Бабуркою» (id за назвою місця не підставляється)', async () => {
+  const { resolveTargets } = await import('../resolve-targets.mjs');
+  const ctx = [{ id: 'm-1', kind: 'jet', location: 'Бабурка', position: { lat: 47.82, lon: 35.04 } }];
+  const out = await resolveTargets({ targets: [{ type: JT, mode: 'over', count: 1, location_name: 'Бабурка', region: Z }] },
+    { channelId: 'eeu', id: 5, text: 'Новий реактивний над Бабуркою', region: Z }, ctx,
+    { resolveName: async () => ({ ok: true, coordinates: { lat: 47.82, lon: 35.04 }, matchedName: 'Бабурка' }) });
+  assert.equal(out[0].target_id, null);
+});
+
+test('пара ×2: «На Білокоровичі» → «А цей на Олевськ» — пара розходиться на дві цілі', () => {
+  const at = Date.parse('2026-12-12T20:00:00Z'), ZH = 'Житомирська область';
+  let { state } = processIngest(createState(), { channelId: 'ad', id: 1, region: ZH, text: 'Коростень, Полиське подлет',
+    ai: { targets: [course(JT, ZH, 'Коростень', 50.95, 28.64, { count: 2 })] } }, at);
+  ({ state } = processIngest(state, { channelId: 'ad', id: 2, replyTo: 1, region: ZH, text: 'На Белокоровичи',
+    ai: { targets: [course(JT, ZH, 'Нові Білокоровичі', 51.10, 28.03, { count: 1 })] } }, at + 4 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'ad', id: 3, replyTo: 2, region: ZH, text: 'А цей на Олевск',
+    ai: { targets: [course(JT, ZH, 'Олевськ', 51.21, 27.65, { count: 1 })] } }, at + 8 * 60_000));
+  const ms = live(state);
+  assert.equal(ms.reduce((n, m) => n + (m.count || 1), 0), 2);
+  assert.ok(ms.some((m) => m.destination?.label === 'Олевськ') && ms.some((m) => m.destination?.label === 'Нові Білокоровичі'), ms.map((m) => m.destination?.label + '×' + m.count).join(','));
+});
+
+test('міський перелік «1 Бородок 1 ГЕС» не прибирає дрон за 100 км (на Пологи з Донеччини)', () => {
+  const at = Date.parse('2026-12-12T20:05:00Z');
+  const over = (name, lat, lon) => ({ type: JT, mode: 'over', count: 1, region: Z, location_name: name, coordinates: { lat, lon } });
+  let { state } = processIngest(createState(), { channelId: 'eeu', id: 1, region: Z, text: 'Реактивний з Донеччини на Пологи',
+    ai: { targets: [course(JT, Z, 'Пологи', 47.48, 36.25, { from_location: 'Донеччина' })] } }, at);
+  ({ state } = processIngest(state, { channelId: 'eeu', id: 2, region: Z, text: 'Бородок', ai: { targets: [over('Бородок', 47.89, 35.07)] } }, at + 60_000));
+  ({ state } = processIngest(state, { channelId: 'eeu', id: 3, region: Z, text: 'ГЕС', ai: { targets: [over('ГЕС', 47.87, 35.08)] } }, at + 70_000));
+  ({ state } = processIngest(state, { channelId: 'eeu', id: 4, replyTo: 3, region: Z, text: '1 Бородок \n1 ГЕС',
+    ai: { targets: [over('Бородок', 47.89, 35.07), over('ГЕС', 47.87, 35.08)] } }, at + 6 * 60_000));
+  assert.ok(live(state).some((m) => m.destination?.label === 'Пологи'));
+});
+
+test('повтор «→Пологи», коли ціль Пологи вже пролетіла, — не розвертає її назад', () => {
+  const at = Date.parse('2026-12-12T20:05:00Z');
+  const row = (extra = {}) => ({ ...course(JT, Z, 'Пологи', 47.4811, 36.2528, { from_location: 'Донеччина', from_coordinates: { lat: 48.062, lon: 37.764 } }), ...extra });
+  let { state } = processIngest(createState(), { channelId: 'eeu', id: 1, region: Z, text: 'Реактивний з Донеччини на Пологи', ai: { targets: [row()] } }, at);
+  const id = live(state)[0].id;
+  ({ state } = processIngest(state, { channelId: 'eeu', id: 1, isEdit: true, region: Z, text: 'Реактивний з Донеччини на Пологи', ai: { targets: [row({ target_id: id })] } }, at + 9 * 60_000));
+  const m = live(state)[0];
+  assert.ok(Math.abs(((m.bearing - 241 + 540) % 360) - 180) < 30, String(m.bearing));
+  // і не летить назад до Пологів
+  const pol = { lat: 47.4811, lon: 36.2528 };
+  const d0 = haversineKm(positionAt(m, at + 9 * 60_000), pol), d1 = haversineKm(positionAt(m, at + 12 * 60_000), pol);
+  assert.ok(d1 >= d0 - 0.5, `${d0} → ${d1}`);
+});
+
+test('«від Іршанська в сторону Черняхова»: маркер іде через Іршанськ на Черняхів, а не старим курсом далі', () => {
+  const R = 'Житомирська область', at = Date.parse('2026-12-12T20:08:00Z');
+  let { state } = processIngest(createState(), { channelId: 'ad', id: 1, region: R, text: 'На Малин газуе',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: R, location_name: 'Чоповичі', coordinates: { lat: 50.834, lon: 28.951 }, target_point: 'Малин', destination_coordinates: { lat: 50.769, lon: 29.237 } }] } }, at);
+  const id = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'ad', id: 2, replyTo: 1, region: R, text: 'На Иршанск',
+    ai: { targets: [{ type: JT, mode: 'course', count: 1, region: R, target_point: 'Іршанськ', destination_coordinates: { lat: 50.749, lon: 28.721 }, target_id: id }] } }, at + 6 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'ad', id: 3, region: R, text: 'В области 1× РБпЛА от Иршанска в сторону Черняхова',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: R, location_name: 'Іршанськ', coordinates: { lat: 50.749, lon: 28.721 }, target_point: 'Черняхів', destination_coordinates: { lat: 50.454, lon: 28.674 }, target_id: id }] } }, at + 9.5 * 60_000));
+  const p = positionAt(state.markers[id], at + 14.5 * 60_000);
+  assert.ok(haversineKm(p, { lat: 50.454, lon: 28.674 }) < 15, JSON.stringify(p));
+});
+
+test('кілька точок підряд позаду маркера: знижена швидкість не стає крейсерською (реактивний не повзе 150 км/год)', () => {
+  const R = 'Чернігівська область', at = Date.parse('2026-12-12T20:20:00Z');
+  const row = (extra) => ({ type: JT, mode: 'over', count: 1, region: R, target_point: 'Жукотки', destination_coordinates: { lat: 51.512, lon: 31.085 }, ...extra });
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 1, region: R, text: 'x', ai: { targets: [row({ location_name: 'Бурівка', coordinates: { lat: 51.78, lon: 31.33 } })] } }, at);
+  const id = Object.keys(state.markers)[0];
+  for (const [n, t, lat, lon] of [[2, 2, 51.67, 31.23], [3, 3, 51.614, 31.178], [4, 4, 51.56, 31.13]]) {
+    ({ state } = processIngest(state, { channelId: 'rc', id: n, replyTo: n - 1, region: R, text: 'x', ai: { targets: [row({ target_id: id, location_name: 'p', coordinates: { lat, lon } })] } }, at + t * 60_000));
+  }
+  ({ state } = processIngest(state, { channelId: 'rc', id: 9, replyTo: 4, region: R, text: 'Далі на Андріївку',
+    ai: { targets: [{ type: JT, mode: 'course', count: 1, region: R, target_id: id, target_point: 'Андріївка', destination_coordinates: { lat: 51.40, lon: 31.01 } }] } }, at + 8 * 60_000));
+  assert.ok(state.markers[id].speedKmh >= 400, String(state.markers[id].speedKmh));
+});

@@ -62,6 +62,18 @@ for (const line of fs.readFileSync(logFile, 'utf8').split(/\r?\n/)) {
   items.push({ p, at });
 }
 items.sort((a, b) => a.at - b.at);
+// предки в гілці (як listener: threadIds) — для старих логів відновлюємо з replyTo всіх повідомлень
+{
+  const parentOf = new Map();
+  for (const { p } of items) if (p.replyTo != null) parentOf.set(`${p.channelId}:${p.id}`, p.replyTo);
+  for (const it of items) {
+    if (Array.isArray(it.p.threadIds) && it.p.threadIds.length) continue;
+    const ids = [];
+    let cur = it.p.replyTo != null ? parentOf.get(`${it.p.channelId}:${it.p.replyTo}`) : null;
+    while (cur != null && ids.length < 6) { ids.push(cur); cur = parentOf.get(`${it.p.channelId}:${cur}`); }
+    it.p = { ...it.p, threadIds: ids };
+  }
+}
 // Регіон каналу — як у слухача (config.json chats[].region); інші поля конфіга не читаємо.
 try {
   const chats = JSON.parse(fs.readFileSync(path.join(root, 'telegram-ingest', 'config.json'), 'utf8')).chats || [];
@@ -154,7 +166,8 @@ for (const { p, at } of items) {
     }
     b.nearest = best;
     // Імовірний дубль: та сама ціль двічі — інше повідомлення, той самий вид, курс/місце збігаються, і канал не казав «+1/новий/інший».
-    const explicitNew = NEW_TARGET_RE.test(String(p.text || '')) || (result.logs || []).some((l) => l.startsWith('split ') && l.endsWith(` ${me.id}`));
+    // «Пуск КАБ …» — щоразу нова бомба (інший літак/пуск), а не повтор попередньої
+    const explicitNew = NEW_TARGET_RE.test(String(p.text || '')) || (me.kind === 'kab' && /(^|[^\p{L}])пуск/iu.test(String(p.text || ''))) || (result.logs || []).some((l) => l.startsWith('split ') && l.endsWith(` ${me.id}`));
     const dest = me.destination;
     for (const o of live) {
       if (o.id === me.id || o.kind !== me.kind || explicitNew) continue;

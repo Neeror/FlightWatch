@@ -694,3 +694,11 @@ test('кругова стрілка на карті («кружляє») — ц�
     ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', count: 1, status: 'кружляє', coordinates: { lat: 47.84, lon: 35.14 }, position_source: 'map' }] } }, at);
   assert.equal(Object.values(r.state.markers)[0].loiter, true);
 });
+
+test('типовий маршрут: після Славутича ціль летить далі на ЧЗВ (захід), а не прямо на південь', async () => {
+  const { corridorBearing } = await import('../default-routes.mjs');
+  const b = corridorBearing({ lat: 51.52, lon: 30.75 }, 215);
+  assert.ok(b > 220 && b < 320, 'далі на ЧЗВ: ' + b);
+  assert.equal(corridorBearing({ lat: 47.84, lon: 35.14 }, 90), null, 'Запоріжжя — не на коридорі');
+  assert.equal(corridorBearing({ lat: 51.52, lon: 30.75 }, 40), null, 'летить проти коридору — не чіпаємо');
+});

@@ -515,12 +515,14 @@ function freezeAt(marker, now) {
   if (!marker.position || marker.estimated || !marker.t0 || !marker.speedKmh || !Number.isFinite(now)) return;
   const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
   if (!elapsedKm || (!marker.destination && !Number.isFinite(marker.bearing))) return;
-  const path = futurePath(marker);
+  const path = futurePath(marker, { steer: false });
   const w = walk(marker, elapsedKm);
-  let passed = path.length - w.remaining.length;
+  // крок коридору (1 км після останнього пункту) — не пункт: рахуємо лише справжні
+  let passed = Math.min(path.length, path.length - Math.max(0, w.remaining.length - (futurePath(marker).length - path.length)));
+  const allDone = path.length > 0 && passed >= path.length;
   if (marker.rejoin && passed > 0) { marker.rejoin = null; passed -= 1; if (!passed && w.remaining.length) { marker.position = { lat: w.pos.lat, lon: w.pos.lon }; marker.bearing = w.bearing; marker.t0 = now; return; } }
   // усі точки пройдено — пам'ятаємо останню X (за нею ланцюжок курсів шукає ту саму ціль)
-  if (path.length && !w.remaining.length) { const wps = marker.waypoints || []; if (wps.length) marker.destination = wps[wps.length - 1]; marker.waypoints = []; }
+  if (allDone) { const wps = marker.waypoints || []; if (wps.length) marker.destination = wps[wps.length - 1]; marker.waypoints = []; }
   else if (passed > 0) { const wps = marker.waypoints || []; marker.destination = wps[passed - 1]; marker.waypoints = wps.slice(passed); }
   marker.position = { lat: w.pos.lat, lon: w.pos.lon };
   marker.bearing = w.bearing;
@@ -673,6 +675,7 @@ export const NORTH_BORDER = Object.freeze([
 ]);
 const BORDER_START_KM = 120;
 /** Лінія фронту — та сама, що на мапі (public/data/front-line.js, [lon, lat]). */
+import { corridorBearing } from './default-routes.mjs';
 import { FRONT_LINE as FRONT_LINE_LONLAT } from '../public/data/front-line.js';
 const FRONT_LINE = FRONT_LINE_LONLAT.map(([lon, lat]) => ({ lat, lon }));
 /** Найближча точка ламаної. */
@@ -1115,14 +1118,25 @@ function distanceToDestination(marker, position) {
 }
 
 /** Майбутній шлях: точка призначення, далі точки «на А/Б» по черзі. */
-function futurePath(marker) {
+function futurePath(marker, { steer = true } = {}) {
   const dest = marker.destination ? normalizePosition(marker.destination) : null;
   const rejoin = marker.rejoin ? normalizePosition(marker.rejoin) : null;
   // маркер проскочив пункт раніше за справжню ціль: до нього назад не ведемо (тримає свій курс, поки не прийде нова точка)
   const held = dest && marker.holdDest && haversineKm(marker.holdDest, dest) < 0.5;
   if (!dest || held) return rejoin ? [rejoin] : [];
   const rest = (marker.waypoints || []).map(normalizePosition).filter(Boolean);
-  return [...(rejoin ? [rejoin] : []), dest, ...rest];
+  const path = [...(rejoin ? [rejoin] : []), dest, ...rest];
+  // типовий маршрут (Ріпки–Славутич → ЧЗВ → уздовж кордону…): переліт після останнього пункту — уздовж коридору, а не по прямій.
+  // Крок у 1 км у тому напрямку стає останньою точкою шляху: і сервер, і клієнт далі ведуть ціль цим курсом (≤25 км)
+  const cityPart = /,/.test(String(marker.destination?.label || ''));
+  if (steer && !marker.loiter && !cityPart && marker.kind !== 'missile' && marker.kind !== 'kab' && !['fpv', 'molnia'].includes(shortType(marker))) {
+    const last = path.at(-1), prev = path.length > 1 ? path.at(-2) : normalizePosition(marker.position);
+    if (prev && haversineKm(prev, last) > 2) {
+      const brg = corridorBearing(last, initialBearing(prev, last));
+      if (Number.isFinite(brg)) path.push(destinationPoint(last, brg, 1));
+    }
+  }
+  return path;
 }
 
 /**

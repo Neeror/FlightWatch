@@ -138,15 +138,18 @@ export const SYSTEM_PROMPT = `Ти — диспетчер мапи повітр�
 • курс_img іконки — куди дивиться НІС: у трикутника-шахеда (помаранчевий дельта-трикутник) ніс — гострий кут НАВПРОТИ вирізу-хвоста; у стрілки-літака — вістря. Перевір кожну іконку окремо, не став однаковий кут усім.
 • НЕ цілі: іконки легенди, логотипи, водяні знаки, аеродроми / трикутники пуску, зафарбовані області, кола міст.
 • AV на карті не повертай. k="alerts" і "other" → m=[].
+• id іконки (9-та позиція) — ОБОВʼЯЗКОВО звір кожну іконку з «Активними цілями»: та сама ціль = того ж виду, «де зараз» / lat,lon до ~50 км від іконки і курс не протилежний (різниця < 90°) → дай її id. Одна активна ціль — щонайбільше одній іконці; група ×N — одній іконці. Нема такої → null (нова ціль). Карта — лише уточнення місця й курсу вже відомих цілей; нову ціль з карти став, лише коли поруч справді жодної.
 • Ціль з картинки — ТІЛЬКИ в m, не дублюй її в t. У t — лише цілі з тексту повідомлення.
 • Якщо цілей 300 — перелічи всі, без пропусків.
 
 ФОРМАТ: {"info":false,"s":"до 12 слів","t":[...],"maps":[...]}`;
 
 function compactMarkers(markers) {
-  return (markers || []).slice(0, 20).map((m) => [
-    m.id, m.type, m.count || 1, m.region || null, m.location || null, m.targetPoint || null,
-    Math.round((m.ageSec || 0) / 60), m.status,
+  const r2 = (v) => (Number.isFinite(Number(v)) ? Math.round(Number(v) * 100) / 100 : null);
+  return (markers || []).slice(0, 25).map((m) => [
+    m.id, m.type, m.count || 1, m.region || null, m.place || m.location || null, m.targetPoint || m.destination?.label || null,
+    Number.isFinite(m.course) ? m.course : null, r2(m.position?.lat), r2(m.position?.lon),
+    Math.round((m.ageSec || 0) / 60),
   ]);
 }
 
@@ -164,7 +167,7 @@ function contextBlock(payload, { imagesCount = 0, chunkNote = null } = {}) {
     textProfile ? `Як читати цей канал: ${textProfile}` : "",
     hints.nearby?.length ? `Орієнтири області: ${hints.nearby.join(", ")}.` : "",
     payload.previousMarkers?.length
-      ? `Активні цілі [id, тип, к-сть, область, місце, куди, хв тому, статус]:\n${JSON.stringify(compactMarkers(payload.previousMarkers))}`
+      ? `Активні цілі [id, тип, к-сть, область, де зараз, куди, курс°, lat, lon, хв тому]:\n${JSON.stringify(compactMarkers(payload.previousMarkers))}`
       : "Активних цілей немає.",
     recent.length ? `Попередні повідомлення каналу:\n${recent.map((t) => `- ${t}`).join("\n")}` : "",
     payload.parentText ? `Це відповідь на: ${String(payload.parentText).slice(0, 500)}` : "",

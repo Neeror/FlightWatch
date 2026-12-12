@@ -9,6 +9,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { FRONT_LINE } from '../public/data/front-line.js';
 
 const dataDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public', 'data');
 
@@ -141,4 +142,33 @@ export function isDeepEnemyArea(point, bufferKm = 12) {
   if (!occupied) for (const ring of border) for (let i = 1; i < ring.length; i += 1) if (segKm(lon, lat, ring[i - 1], ring[i]) <= 8) return false;
   for (const [a, b] of front) if (segKm(lon, lat, a, b) <= bufferKm) return false;
   return true;
+}
+
+/** Підконтрольні прибережні міста: іконка в морі біля них — ціль, що заходить на місто (Одеса, Ізмаїл…). */
+const COAST_CITIES = [
+  [45.35, 28.84], [45.45, 29.27], [45.40, 29.59], [46.19, 30.35], [46.07, 30.47], [46.30, 30.65],
+  [46.48, 30.72], [46.62, 31.10], [46.67, 31.20], [46.61, 31.55], [46.97, 32.00],
+];
+/**
+ * Іконка з карти всієї України, яку не ставимо (користувач 12.12): на окупованій території (далі frontKm від фронту),
+ * за кордоном (далі borderKm від кордону) або в морі далеко від підконтрольних міст (далі seaKm). Повертає причину або null.
+ */
+export function nationalMapReject(point, { frontKm = 5, borderKm = 3, seaKm = 35 } = {}) {
+  const lat = Number(point?.lat), lon = Number(point?.lon);
+  if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+  const { border } = load();
+  if (!border.length) return null;
+  if (border.some((ring) => inRing(lon, lat, ring))) {
+    if (!isOccupied(point)) return null;
+    // відступ — від лінії бойового зіткнення (як на мапі), а не від контуру DeepState: той іде й узбережжям (Бердянськ)
+    for (let i = 1; i < FRONT_LINE.length; i += 1) if (segKm(lon, lat, FRONT_LINE[i - 1], FRONT_LINE[i]) <= frontKm) return null;
+    return 'occupied';
+  }
+  if (isSea(lat, lon)) {
+    const kx = 111.32 * Math.cos(lat * Math.PI / 180);
+    const near = COAST_CITIES.some(([y, x]) => Math.hypot((x - lon) * kx, (y - lat) * 110.57) <= seaKm);
+    return near ? null : 'sea';
+  }
+  for (const ring of border) for (let i = 1; i < ring.length; i += 1) if (segKm(lon, lat, ring[i - 1], ring[i]) <= borderKm) return null;
+  return 'abroad';
 }

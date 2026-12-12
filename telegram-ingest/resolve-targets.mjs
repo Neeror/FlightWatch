@@ -18,7 +18,7 @@ const findLandmark = (name, region) => curatedLandmark(name, region) || findCity
 import { NEW_TARGET_RE, parentIsSummary, kindOfTarget } from './marker-tracker.mjs';
 import { georeference, imageSize, bearingDeg, validXY } from './map-georef.mjs';
 import { directionPoint, canonicalRegion, cardinalCourse } from './directions.mjs';
-import { isDeepEnemyArea } from './occupied.mjs';
+import { isDeepEnemyArea, nationalMapReject } from './occupied.mjs';
 import { mapIgnoresOccupied, mapArrowIsTrail } from './channel-profiles.mjs';
 
 const R = 6371;
@@ -303,7 +303,11 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
           if (validXY(q)) { mapHead = ref.toLatLon(q); iconOnly = true; }
         }
         mapError = ref.errorKm;
-        if (mapIgnoresOccupied(payload?.chatRef) && isDeepEnemyArea(mapPos)) continue;
+        // карта всієї України (загальний канал): іконки на окупованій, за кордоном і далеко в морі не ставимо
+        if ((mapIgnoresOccupied(payload?.chatRef) || !payload?.region) && nationalMapReject(mapPos)) {
+          onUnresolved?.({ ...target, region }, { reason: 'map-' + nationalMapReject(mapPos) });
+          continue;
+        }
         // загальна карта — повний знімок ситуації від каналу: сервер прибере його старі іконки, яких тут немає
         if (mapIgnoresOccupied(payload?.chatRef)) cleaned.map_snapshot = true;
       }

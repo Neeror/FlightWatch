@@ -573,6 +573,9 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
   for (const m of recallableMarkers(state)) {
     // ціль, уже взята цим повідомленням, — інша іконка тієї ж карти, не зливаємо
     if (!kindFits(m.kind, kind) || typeClash(m, target) || m.estimated || claimed.has(m.id)) continue;
+    // FPV і «Молнія» літають коротко й недалеко: окремий пост (не відповідь у гілці) — новий дрон, якщо стара вже
+    // «не фіксується» чи далі 10 км («Балабине фпв» → за 10 хв «Хортицький фпв» — інший FPV, а не той самий)
+    if (['fpv', 'molnia'].includes(shortType(m)) && payload?.replyTo == null && (isDeleted(m) || haversineKm(m.position, position) > 10)) continue;
     // Канал веде цю ціль гілкою відповідей, а тут окремий пост з типом цілі — інша ціль.
     // Окремий пост із точним місцем за 15 км від цілі гілки — це вона ж (канал просто не відповів у гілку).
     // …або саме в пункті, куди гілка її щойно вела («На Краснопілля» → окремий пост «Краснопілля/Шевчік/Тополя/ЮМЗ»)
@@ -819,7 +822,7 @@ function crossChannelCourse(state, payload, target, destination, at, claimed) {
   for (const m of liveMarkers(state)) {
     // «✈️БпЛА» загального каналу й реактивний з обласного — часто той самий дрон
     const sameKind = kindFits(m.kind, kind) || (m.kind === 'jet' && kind === 'uav') || (m.kind === 'uav' && kind === 'jet');
-    if (claimed.has(m.id) || !sameKind || String(m.channelId ?? '') === channel) continue;
+    if (claimed.has(m.id) || !sameKind || typeClash(m, target) || String(m.channelId ?? '') === channel) continue;
     if (at - m.lastSeenAt > 12 * 60_000 || at < m.lastSeenAt - 60_000) continue;
     // рядок зведення «Дніпропетровщина: →Кринички/Кам'янське» — про ціль, що вже В тій області; ціль, яку щойно вів обласний канал
     // ІНШОЇ області («БпЛА над Кушугумом», Запоріжжя), — не вона, хіба що її власний пункт поруч із названим
@@ -828,6 +831,11 @@ function crossChannelCourse(state, payload, target, destination, at, claimed) {
       && m.textAt && at - m.textAt < TRACKER_CONFIG.regionalLeadMs
       && oblastKey(m.regionalRegion) !== oblastKey(target.region)
       && !(m.destination && haversineKm(normalizePosition(m.destination) || m.destination, destination) <= 40)) continue;
+    // обласний канал іншої області щойно (≤10 хв) повів цю ціль текстом («Реактивний на Солоне з Запорізької», Дніпро) —
+    // запорізький перелік за хвилину її не забирає й не повертає назад, хіба що назвав той самий пункт (≤25 км)
+    if (isRegionalSource(payload) && regionalFresh(m, at) && m.regionalRegion && at - Math.max(m.textAt || 0, m.courseAt || 0) < TRACKER_CONFIG.regionalLeadMs
+      && oblastKey(m.regionalRegion) !== oblastKey(payload.region)
+      && !(m.destination && haversineKm(normalizePosition(m.destination) || m.destination, destination) <= 25)) continue;
     const here = guessAt(m, at) || m.position;
     const approach = Number(target.course_deg ?? target.courseDeg);
     if (Number.isFinite(approach) && here) {
@@ -921,7 +929,7 @@ function regionalLeadFor(state, payload, target, destination, at, claimed) {
   let best = null, bestKm = Infinity;
   for (const m of liveMarkers(state)) {
     if (claimed.has(m.id) || !regionalFresh(m, at) || String(m.region || '').toLowerCase().trim() !== region) continue;
-    if (!(m.kind === kind || (m.kind === 'jet' && kind === 'uav') || (m.kind === 'uav' && kind === 'jet'))) continue;
+    if (!(m.kind === kind || (m.kind === 'jet' && kind === 'uav') || (m.kind === 'uav' && kind === 'jet')) || typeClash(m, target)) continue;
     const here = guessAt(m, at) || m.position;
     const km = here ? haversineKm(here, destination) : Infinity;
     // «Найближчий на Кагарлик» — не та ціль, що вже йде з області на Житомирщину (протилежний бік)
@@ -1101,7 +1109,9 @@ function distanceToDestination(marker, position) {
 function futurePath(marker) {
   const dest = marker.destination ? normalizePosition(marker.destination) : null;
   const rejoin = marker.rejoin ? normalizePosition(marker.rejoin) : null;
-  if (!dest) return rejoin ? [rejoin] : [];
+  // маркер проскочив пункт раніше за справжню ціль: до нього назад не ведемо (тримає свій курс, поки не прийде нова точка)
+  const held = dest && marker.holdDest && haversineKm(marker.holdDest, dest) < 0.5;
+  if (!dest || held) return rejoin ? [rejoin] : [];
   const rest = (marker.waypoints || []).map(normalizePosition).filter(Boolean);
   return [...(rejoin ? [rejoin] : []), dest, ...rest];
 }
@@ -1127,6 +1137,7 @@ function glideTo(marker, shown, fix, at, errKm = 0) {
   marker.cruiseKmh = cruise;
   marker.fix = { lat: fix.lat, lon: fix.lon, at };
   marker.rejoin = null;
+  marker.holdDest = null;
   const gap = shown ? haversineKm(shown, fix) : 0;
   if (!shown || gap <= 1 || gap > 80) { marker.position = fix; marker.t0 = at; return; }
   // зсув у межах похибки карти — шум: маркер лишається де є, швидкість і курс не чіпаємо
@@ -1135,6 +1146,16 @@ function glideTo(marker, shown, fix, at, errKm = 0) {
   const dest = normalizePosition(marker.destination);
   marker.position = { lat: shown.lat, lon: shown.lon };
   marker.t0 = at;
+  // маркер уже проскочив пункт, до якого справжня ціль (fix) ще летить: не розвертаємо його назад до пункту —
+  // він лишається де є і повільно тримає свій курс, поки справжня не наздожене (поворот на 90–180° сам по собі — неправда)
+  if (dest && haversineKm(fix, dest) > 3 && haversineKm(shown, dest) > 3
+    && angleDiff(initialBearing(fix, dest), initialBearing(shown, dest)) > 90) {
+    marker.bearing = Number.isFinite(marker.bearing) ? marker.bearing : initialBearing(fix, dest);
+    marker.speedKmh = Math.round(Math.max(lo * 0.5, cruise * 0.3));
+    marker.rejoin = null;
+    marker.holdDest = { lat: dest.lat, lon: dest.lon };
+    return;
+  }
   if (dest && haversineKm(fix, dest) > 3) {
     marker.speedKmh = Math.round(Math.min(hi, Math.max(lo * 0.5, cruise * haversineKm(shown, dest) / haversineKm(fix, dest))));
   } else {
@@ -1150,7 +1171,9 @@ function glideTo(marker, shown, fix, at, errKm = 0) {
       marker.bearing = brg;
       marker.speedKmh = Math.round(Math.max(lo * 0.5, along > 2 ? cruise * 0.5 : cruise));
     } else {
-      const aim = destinationPoint(fix, brg, cruise * 3 / 60);
+      // точка повернення на курс — завжди попереду маркера по курсу (не позаду): маркер, що відхилився вбік,
+      // сходиться під кутом, а не розвертається назад
+      const aim = destinationPoint(fix, brg, Math.max(0, along) + cruise * 3 / 60);
       marker.rejoin = { lat: aim.lat, lon: aim.lon };
       marker.speedKmh = Math.round(Math.min(hi, Math.max(lo * 0.5, haversineKm(shown, aim) / (3 / 60))));
     }
@@ -1169,7 +1192,7 @@ function walk(marker, elapsedKm) {
     const km = haversineKm(from, point);
     if (km < 0.05) continue;
     const legBearing = initialBearing(from, point);
-    if (left <= km) return { pos: destinationPoint(from, legBearing, left), bearing: legBearing, remaining: path.slice(i) };
+    if (left <= km) return { pos: destinationPoint(from, legBearing, left), bearing: legBearing, remaining: path.slice(i), overLeft: null };
     left -= km;
     // на точці повороту курс — уздовж відрізка, яким ціль долетіла; огризок < 3 км (ціль уже майже там) напрямку не задає
     if (km >= 3 || !Number.isFinite(marker.bearing)) bearing = (initialBearing(point, from) + 180) % 360;
@@ -1185,16 +1208,21 @@ function walk(marker, elapsedKm) {
   // без пункту призначення (лише фікс з карти чи «над X») далі ніж на 8 км не вгадуємо: ціль могла кружляти,
   // а карта й так приходить із запізненням (користувач 11.12: «біля Межової», а маркер відлетів на 40 км)
   // курс словами з гілки («на Північ») — далі звичайні 25 км, а не 8, як для точки з карти
-  let over = Math.min(path.length || (marker.textCourseAt && marker.textCourseAt >= (marker.fix?.at || 0)) ? cap : Math.min(cap, NO_DEST_DRIFT_KM), path.length ? left * 0.5 : left);
+  const capEff = path.length || (marker.textCourseAt && marker.textCourseAt >= (marker.fix?.at || 0)) ? cap : Math.min(cap, NO_DEST_DRIFT_KM);
+  let over = Math.min(capEff, path.length ? left * 0.5 : left);
   // за кордон (Росія, Білорусь) «далі тим самим курсом» не ведемо: ціль у нас уже не відстежують
+  let blocked = false;
   if (over > 0 && Number.isFinite(over)) {
     let ok = 0;
-    for (let d = 2; d <= over + 2; d += 2) { if (abroadPoint(destinationPoint(from, bearing, Math.min(d, over)))) break; ok = Math.min(d, over); }
+    for (let d = 2; d <= over + 2; d += 2) { if (abroadPoint(destinationPoint(from, bearing, Math.min(d, over)))) { blocked = true; break; } ok = Math.min(d, over); }
     over = ok;
   } else if (over > 0) {
     over = 0;
   }
-  return { pos: over > 0 ? destinationPoint(from, bearing, over) : from, bearing, remaining: [] };
+  // скільки ще ціль може пролетіти після останньої точки: клієнт, отримавши нову базу, не дає їй ще раз «повних» 25 км
+  // (інакше маркер, що довго на мапі, повзе без кінця, а потім розвертається до справжньої точки)
+  const overLeft = blocked ? 0 : Math.max(0, capEff - over);
+  return { pos: over > 0 ? destinationPoint(from, bearing, over) : from, bearing, remaining: [], overLeft };
 }
 
 function headingFor(marker, now = null) {
@@ -1404,7 +1432,8 @@ export function processIngest(inputState, payload, now = Date.now()) {
           const here = guessAt(m, at) || m.position;
           // «1 від кушугума на Полуторку» — ціль, що летіла на Кушугум / Полуторку (за назвою, навіть не знайденою на мапі)
           const labels = [m.destination?.label, m.targetPoint, ...(m.mentions || [])];
-          if (names.some((n) => labels.some((l) => sameName(n, l)))) return 0;
+          const countGap = parseCount(t.count) !== (m.count || 1) ? 25 : 0;
+          if (names.some((n) => labels.some((l) => sameName(n, l)))) return countGap;
           // зведення повторює пункт, який ціль уже пройшла (гілка відтоді дала новий) — це вона ж
           // (слабше за ціль, що летить туди зараз: та має пункт саме тут)
           if (dest && (m.pastDests || []).some((p) => haversineKm(p, dest) < 1.5)) return 8;
@@ -1412,7 +1441,18 @@ export function processIngest(inputState, payload, now = Date.now()) {
           if (dest) { if (m.destination) d.push(haversineKm(m.destination, dest)); if (here) d.push(haversineKm(here, dest)); }
           if (pos) { if (here) d.push(haversineKm(here, pos)); if (m.destination) d.push(haversineKm(m.destination, pos)); }
           const km = d.length ? Math.min(...d) : Infinity;
-          return km <= TRACKER_CONFIG.chainRadiusKm ? km : Infinity;
+          // «1 реактивний на Кушугум» без місця: це ціль, що вже летить приблизно туди. Ціль по інший бік міста, що летить
+          // в інший бік (від Томаківки на захід), рядок не перетягує — розворот на 90°+ сам по собі неправда (користувач 12.12)
+          // «2 реактивних на Берестин» — це пара ×2, а не одиночна ціль (кількість у переліку — сильна прикмета): countGap вище
+          if (dest && !pos && here && haversineKm(here, dest) > 15) {
+            const h = headingFor(m, at);
+            if (Number.isFinite(h)) {
+              const off = angleDiff(h, initialBearing(here, dest));
+              // протилежний курс — великий штраф, а не заборона: перелік обласного каналу повний, і якщо іншої цілі немає — це вона
+              if (km <= TRACKER_CONFIG.chainRadiusKm) return km + off * 0.3 + (off > 90 ? 40 : 0) + countGap;
+            }
+          }
+          return km <= TRACKER_CONFIG.chainRadiusKm ? km + countGap : Infinity;
         });
       });
       const MISS = TRACKER_CONFIG.chainRadiusKm;
@@ -2380,6 +2420,14 @@ export function processAlarm(inputState, now = Date.now()) {
   return { state, events, nextAlarmAt: nextAlarm(state, now) };
 }
 
+/** Скільки км ціль ще пролетить після останньої точки шляху (null — ще не дійшла до кінця шляху, клієнт рахує сам). */
+function overLeftAt(marker, now) {
+  if (marker.estimated || !marker.position || !marker.t0 || !marker.speedKmh) return 0;
+  if (!marker.destination && !Number.isFinite(marker.bearing)) return 0;
+  const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
+  const w = walk(marker, elapsedKm);
+  return w.overLeft == null ? null : Math.round(w.overLeft * 10) / 10;
+}
 function futurePathFrom(marker, now) {
   if (marker.estimated || !marker.position || !marker.t0 || !marker.speedKmh) return futurePath(marker);
   const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
@@ -2397,6 +2445,7 @@ export function serializeMarkers(state, now = Date.now()) {
         route: (marker.history || []).slice(-12),
         // решта шляху від поточної точки — клієнт веде ціль по ній
         path: futurePathFrom(marker, now),
+        overLeft: overLeftAt(marker, now),
         bearing: headingFor(marker, now),
         // курс словами з гілки без пункту: клієнт веде далі до 25 км, а не 8
         textCourse: Boolean(marker.textCourseAt && marker.textCourseAt >= (marker.fix?.at || 0)),
@@ -2428,6 +2477,9 @@ export function serializeContext(state, { channelId, now = Date.now(), maxAgeMs 
     position: (!m.estimated && positionAt(m, now)) || m.position,
     route: (m.history || []).slice(-6),
     location: m.location,
+    // де ціль зараз словами (останній пункт ланцюжка) і куди дивиться — нейронці, щоб пов'язати іконку карти / рядок із ціллю
+    place: (m.chain || []).filter((c) => c?.name).at(-1)?.name || m.location || null,
+    course: (() => { const h = headingFor(m, now); return Number.isFinite(h) ? Math.round(h) : null; })(),
     region: m.region,
     targetPoint: m.targetPoint,
     destination: m.destination ? { lat: m.destination.lat, lon: m.destination.lon, label: m.destination.label } : null,

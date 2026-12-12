@@ -120,6 +120,19 @@ if (cmd === 'map' || cmd === 'post') {
   console.log(`\nНа мапі ${markers.length}:`);
   for (const m of markers) {
     const p = m.position ? `${m.position.lat.toFixed(2)},${m.position.lon.toFixed(2)}` : '—';
-    console.log(`  ${m.id} ${m.type} ×${m.count || 1} @${p} ${m.location || ''}${m.targetPoint ? ' → ' + m.targetPoint : ''} ${m.region || ''} ${Math.round((m.ageSec || 0) / 60)}хв${m.approx ? ' ~' : ''}`);
+    console.log(`  ${m.id} ${m.type} ×${m.count || 1} @${p} ${m.place || m.location || ''}${m.targetPoint ? ' → ' + m.targetPoint : ''}${Number.isFinite(m.course) ? ' ' + m.course + '°' : ''} ${m.region || ''} ${Math.round((m.ageSec || 0) / 60)}хв${m.approx ? ' ~' : ''}`);
   }
+  // підозра на дубль: той самий вид, ≤25 км одна від одної і курси не розходяться (≤60°) або той самий пункт
+  const km = (a, b) => { const r = Math.PI / 180, x = Math.sin((b.lat - a.lat) * r / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin((b.lon - a.lon) * r / 2) ** 2; return 12742 * Math.asin(Math.sqrt(x)); };
+  const kindOf = (t) => /fpv|фпв/i.test(t) ? 'fpv' : /молні/i.test(t) ? 'molnia' : /каб/i.test(t) ? 'kab' : /ракет|х-|калібр|бандерол|іскандер/i.test(t) ? 'msl' : 'uav';
+  const dupes = [];
+  for (let i = 0; i < markers.length; i += 1) for (let j = i + 1; j < markers.length; j += 1) {
+    const a = markers[i], b = markers[j];
+    if (!a.position || !b.position || kindOf(a.type) !== kindOf(b.type)) continue;
+    const d = km(a.position, b.position);
+    const turn = Number.isFinite(a.course) && Number.isFinite(b.course) ? Math.abs(((a.course - b.course) % 360 + 540) % 360 - 180) : 0;
+    const sameDest = a.destination && b.destination && km(a.destination, b.destination) <= 15;
+    if ((d <= 25 && turn <= 60) || (sameDest && d <= 60 && turn <= 45)) dupes.push(`${a.id}~${b.id} ${Math.round(d)}км ${Math.round(turn)}°`);
+  }
+  console.log(dupes.length ? `‼ ПІДОЗРА НА ДУБЛЬ: ${dupes.join(', ')}` : '✓ дублів не видно');
 }

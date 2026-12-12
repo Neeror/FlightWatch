@@ -1023,13 +1023,19 @@ function loop(now){
       // інакше маркер відлітає, а нова серверна точка опиняється позаду — і ціль «сама» розвертається
       const cityPart=/,/.test(String(tg.dest&&tg.dest.label||''));
       const overCap=(tg.marker&&tg.marker.loiter)||tg.t.id==='fpv'?0:tg.t.role==='msl'||tg.t.id==='kab'||cityPart?2:25;
-      if(tg.path&&tg.path.length){
-        // По шляху від бази: точка призначення, далі наступні міста; після кінця — переліт ≤80 км.
-        ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd,overCap,0.5));
-      }else if(travelled>0){
-        pt=destPoint(anchor,tg.hd,Math.min(overCap,tg.marker&&tg.marker.textCourse?overCap:8,travelled));
-      }
-      const flying=travelled>0;
+      // сервер каже, скільки ціль ще може пролетіти за останньою точкою (overLeft): нова база не дає їй знову «повних» 25 км
+      const restKm=tg.marker&&Number.isFinite(tg.marker.overLeft)?tg.marker.overLeft:null;
+      const axisAt=(trav)=>{
+        if(tg.path&&tg.path.length)return walkPath(anchor,tg.path,trav,tg.hd,overCap,0.5);
+        if(trav<=0)return{pt:anchor,course:tg.hd};
+        const cap=restKm!=null?Math.min(overCap,restKm):Math.min(overCap,tg.marker&&tg.marker.textCourse?overCap:8);
+        return{pt:destPoint(anchor,tg.hd,Math.min(cap,trav)),course:tg.hd};
+      };
+      ({pt,course}=axisAt(travelled));
+      // справжня ціль уже «стала» (переліт за точкою вичерпано): маркер долітає до неї й стоїть — без нишпорення вбік
+      // і без розвороту назад (раніше маркер повз далі на 30% швидкості, а за 40 км розвертався до точки)
+      const parked=travelled>0&&haversineKm(pt,axisAt(travelled+0.5).pt)<0.05;
+      const flying=travelled>0&&!parked;
       const sNow=serverNow();
       const axisPt=pt;
       if(flying)pt=destPoint(axisPt,course+90,weaveKm(tg,sNow));

@@ -613,3 +613,47 @@ test('«Київщина: →ЧЗВ/Житомирщина», потім жит�
   assert.equal(live(state).length, 1);
   assert.equal(live(state)[0].count, 3);
 });
+
+test('ціль, що довго на мапі без нових повідомлень: сервер каже клієнту, що переліт за точкою вичерпано (overLeft=0)', async () => {
+  const { serializeMarkers } = await import('../marker-tracker.mjs');
+  const Z = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: Z, text: 'Реактивний над Кушугумом курс північ',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', count: 1, region: Z, location_name: 'Кушугум', coordinates: { lat: 47.71, lon: 35.21 }, course_deg: 0 }] } }, T);
+  const early = serializeMarkers(state, T + 30_000)[0];
+  assert.ok(early.overLeft > 0, 'щойно — ще летить');
+  const late = serializeMarkers(state, T + 12 * 60_000)[0];
+  assert.equal(late.overLeft, 0, 'за 12 хв переліт вичерпано — клієнт не веде її далі');
+  const p1 = positionAt(state.markers[late.id], T + 12 * 60_000), p2 = positionAt(state.markers[late.id], T + 14 * 60_000);
+  assert.ok(haversineKm(p1, p2) < 0.1, 'стоїть, а не повзе');
+});
+
+test('FPV: окремий пост «Хортицький фпв» після «Балабине фпв … не фіксується» — новий FPV у Хортицькому, а не воскреслий у Балабиному', () => {
+  const Z = 'Запорізька область', F = 'FPV дрон';
+  let { state } = processIngest(createState(), { channelId: 'z', id: 1, region: Z, text: 'Балабине фпв',
+    ai: { targets: [{ type: F, mode: 'over', count: 1, region: Z, location_name: 'Балабине', coordinates: { lat: 47.74, lon: 35.22 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'z', id: 2, replyTo: 1, region: Z, text: 'не фіксується',
+    ai: { targets: [{ type: F, mode: 'clear', count: 1, region: Z, status: 'не фіксується', is_cancelled: true }] } }, T + 2 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'z', id: 3, region: Z, text: 'Хортицький фпв',
+    ai: { targets: [{ type: F, mode: 'over', count: 1, region: Z, location_name: 'Хортицький', coordinates: { lat: 47.82, lon: 35.10 } }] } }, T + 11 * 60_000));
+  const l = live(state);
+  assert.equal(l.length, 1);
+  assert.ok(haversineKm(l[0].position, { lat: 47.82, lon: 35.10 }) < 1);
+});
+
+test('маркер проскочив пункт раніше за справжню ціль — не розвертається назад до пункту', () => {
+  const C = 'Чернігівська область', J = 'Реактивний БпЛА';
+  let { state } = processIngest(createState(), { channelId: 'c', id: 1, region: C, text: 'реактивний над Ріпками на Любеч',
+    ai: { targets: [{ type: J, mode: 'over', count: 1, region: C, location_name: 'Ріпки', coordinates: { lat: 51.82, lon: 31.08 }, target_point: 'Любеч', destination_coordinates: { lat: 51.70, lon: 30.66 } }] } }, T);
+  const m0 = Object.values(state.markers)[0];
+  // за 6 хв маркер (550 км/год) уже за Любечем; канал запізнився: «над Глибоким» (ще до Любеча)
+  ({ state } = processIngest(state, { channelId: 'c', id: 2, replyTo: 1, region: C, text: 'Глибоке',
+    ai: { targets: [{ type: J, mode: 'over', count: 1, region: C, location_name: 'Глибоке', coordinates: { lat: 51.76, lon: 30.86 } }] } }, T + 6 * 60_000));
+  const m = state.markers[m0.id];
+  const a = positionAt(m, T + 6 * 60_000), b = positionAt(m, T + 8 * 60_000);
+  const brg = (p, q) => (Math.atan2((q.lon - p.lon) * Math.cos(p.lat * Math.PI / 180), q.lat - p.lat) * 180 / Math.PI + 360) % 360;
+  if (haversineKm(a, b) > 0.3) {
+    const back = brg(a, { lat: 51.70, lon: 30.66 });
+    const d = Math.abs(((brg(a, b) - back) % 360 + 540) % 360 - 180);
+    assert.ok(d > 90 || haversineKm(a, { lat: 51.70, lon: 30.66 }) < 3, 'не летить назад до Любеча');
+  }
+});

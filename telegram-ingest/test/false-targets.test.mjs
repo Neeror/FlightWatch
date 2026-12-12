@@ -521,3 +521,14 @@ test('реактивний з карти летів на північ, зага�
     ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'course', count: 1, region: K, target_point: 'Лозова', destination_coordinates: { lat: 48.89, lon: 36.32 } }] } }, T + 9 * 60_000));
   assert.equal(live(state).length, 1);
 });
+
+test('карта всієї України: іконки на окупованій, за кордоном і далеко в морі не ставимо; біля Одеси в морі й на фронті — ставимо', async () => {
+  const { nationalMapReject } = await import('../occupied.mjs');
+  assert.equal(nationalMapReject({ lat: 46.75, lon: 36.8 }), 'occupied');   // Бердянськ
+  assert.equal(nationalMapReject({ lat: 45.0, lon: 34.1 }), 'occupied');    // Крим
+  assert.equal(nationalMapReject({ lat: 51.7, lon: 36.2 }), 'abroad');      // Курськ
+  assert.equal(nationalMapReject({ lat: 45.3, lon: 31.8 }), 'sea');         // далеко в морі
+  assert.equal(nationalMapReject({ lat: 46.30, lon: 31.0 }), null);         // море біля Одеси
+  assert.equal(nationalMapReject({ lat: 47.57, lon: 35.78 }), null);        // Оріхів, фронт
+  assert.equal(nationalMapReject({ lat: 46.64, lon: 32.61 }), null);        // Херсон
+});

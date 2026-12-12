@@ -8,6 +8,7 @@ import editedMod from "telegram/events/EditedMessage.js";
 import connections from "telegram/network/connection/index.js";
 import input from "input";
 import { matchMessage } from "./matcher.mjs";
+import { customEmojiOf, withEmojiTypes } from "./custom-emoji.mjs";
 import { validateAiConfig } from "./ai-processor.mjs";
 import { configurePipeline, queueAi, rememberMessage } from "./pipeline.mjs";
 import { refreshOccupied } from "./occupied.mjs";
@@ -237,7 +238,9 @@ function buildPayload(message, meta, result, extra = {}) {
     hasMedia: Boolean(message.media),
     media: extra.media || [],
     link: /^[a-zA-Z]/.test(meta.ref) ? `https://t.me/${meta.ref}/${message.id}` : null,
-    text: message.text || "",
+    // кастомні емодзі (тип цілі значком, Kropuvainfo): id — у лог, відомі — словом у текст
+    customEmoji: customEmojiOf(message),
+    text: withEmojiTypes(message.text || "", customEmojiOf(message), meta.ref),
   };
 }
 

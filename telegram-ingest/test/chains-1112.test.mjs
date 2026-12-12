@@ -269,3 +269,20 @@ test('kudy_letyt: «→Кодима», «→Піщанка», «→Могилі�
   assert.equal(live(state).length, 1);
   assert.equal(live(state)[0].destination.label, 'Могилів-Подільський');
 });
+
+test('«на Сахновщину» — місто, а не область: ціль створюється', () => {
+  const { state } = processIngest(createState(), { channelId: 'monitor1654', id: 1, region: 'Харківська область',
+    text: '**Наразі в області** 🔻Реактивний БПЛА на Сахновщину/Зачепилівку⚠️',
+    ai: { targets: [course(JT, 'Харківська область', 'Сахновщина', 49.1517, 35.8653)] } }, T);
+  assert.equal(live(state).length, 1);
+});
+
+test('точка без курсу на Черкащині (Горбані) + «Київщина: →Богуслав» — одна ціль', () => {
+  let { state } = processIngest(createState(), { channelId: 'cherkasy_nebbo', id: 1, region: 'Черкаська область',
+    text: 'реактивний в районі Горбанів 🛵',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: 'Черкаська область', location_name: 'Горбані', coordinates: { lat: 50.005, lon: 31.884 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, region: null, text: '**Київщина: **Реактивний БпЛА курсом на Богуслав',
+    ai: { targets: [course(JT, 'Київська область', 'Богуслав', 49.55, 30.88)] } }, T + 3 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].destination.label, 'Богуслав');
+});

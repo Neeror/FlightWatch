@@ -715,6 +715,21 @@ function nationalContinuation(state, payload, target, destination, at, claimed) 
     if (!Number.isFinite(travel) || angleDiff(travel, initialBearing(dest, destination)) > 45) continue;
     if (gap < bestGap) { best = m; bestGap = gap; }
   }
+  if (best) return best;
+  // Обласний канал дав лише точку («реактивний в районі Горбанів», Черкащина), без курсу; за 3 хв загальний:
+  // «Київщина: →Богуслав». Ціль у сусідній області ще не ведеться жодна, точка свіжа (≤8 хв) і до пункту ≤110 км —
+  // це вона пішла далі, а не нова. Найближча до пункту.
+  const targetRegion = canonicalOblast(target.region || '');
+  const live = liveMarkers(state).filter((m) => kindFits(m.kind, kind) && !typeClash(m, target));
+  if (targetRegion && live.some((m) => canonicalOblast(m.region || '') === targetRegion)) return null;
+  for (const m of live) {
+    if (claimed.has(m.id) || m.destination || m.approx || Number.isFinite(m.bearing) || !m.regionalAt) continue;
+    if (at - m.lastSeenAt > 8 * 60_000 || at < m.lastSeenAt - 60_000) continue;
+    const here = normalizePosition(m.position);
+    const gap = here ? haversineKm(here, destination) : Infinity;
+    if (gap < 15 || gap > 110) continue;
+    if (gap < bestGap) { best = m; bestGap = gap; }
+  }
   return best;
 }
 function crossChannelCourse(state, payload, target, destination, at, claimed) {
@@ -847,7 +862,8 @@ function rosterText(payload) {
 const regionSummary = (payload) => isRegionalSource(payload) && (REGION_SUMMARY_RE.test(String(payload?.text || '')) || rosterText(payload));
 const oblastKey = (s) => String(s || "").toLowerCase().replace(/[^а-яіїєґ]/gu, "").slice(0, 6);
 const canonicalOblast = (s) => String(s || "").toLowerCase().trim();
-const OBLAST_DEST_RE = /област|щин[аиуі]?$|[^\s]+щина/iu;
+// Назва області («Харківщина», «Вінниччина», «Буковина», «Запорізька область»), але не місто на «-щина» (Сахновщина)
+const OBLAST_DEST_RE = /област|(?:^|[\s(,])(?:вінни|волин|дніпропетров|доне|кур|брян|бєлгород|білгород|житомир|закарпат|запоріж|франків|київ|кіровоград|луган|львів|миколаїв|оде|полтав|рівнен|сум|тернопіль|харків|херсон|хмельни|черка|чернігів|буковин|слобожан|галич|поділл)[а-яіїєґ'’]*(?:щин|ччин)[аиуі]?(?=$|[\s),.])|(?:^|[\s(,])(?:буковин[аиуі]|волин[ьі]|закарпатт[яі])(?=$|[\s),.])/iu;
 const CONTINUE_RE = /^(далі|потім|продовжує|тримає курс|прямує далі|рухається далі|летить далі)/iu;
 const FROM_OUTSIDE_RE = /брянщ|брянськ|курщ|курськ|бєлгород|білгород|білорус|росі|ростов|воронеж|луганщ|донеччин|крим|тот|окупован|кордон/iu;
 function courseSuccessor(state, payload, target, destination, at, claimed) {

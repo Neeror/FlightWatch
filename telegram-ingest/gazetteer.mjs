@@ -1,6 +1,7 @@
 import { cities } from '../public/data/locations.js';
 import { MAJOR_CITIES } from './major-cities.mjs';
 import { REGIONAL_PLACES } from './regional-places.mjs';
+import { OSM_PLACES } from './osm-places-data.mjs';
 
 // Keep this list in the same order as the exported `cities` groups in locations.js.
 // The length assertion below makes a silent group reorder/addition fail at startup.
@@ -118,8 +119,48 @@ function scopedEntries(entries, region, district, community) {
     && (!community || entry.community.includes(normalize(community)) || normalize(community).includes(entry.community)));
 }
 
+// Довідник інколи має хибні координати: «Тростянець (Гайсинський район, Тростянецька громада)» стоїть на однойменному селі
+// під Вінницею (49.10), а смт — біля Гайсина (48.51). Якщо пункт далеко від центру свого району, а в OpenStreetMap є тезка
+// в цьому районі (удвічі ближче до його центру) — беремо її.
+const districtCentres = new Map();
+function districtCentre(entry) {
+  const stem = String(entry.district || '').replace(/\s*район\s*$/u, '').replace(/(?:ський|цький|зький)$/u, '');
+  if (stem.length < 3 || !entry.region) return null;
+  const key = stem + '|' + entry.region;
+  if (!districtCentres.has(key)) {
+    const c = GAZETTEER.find((e) => e.region === entry.region && e.base && e.base.length >= stem.length && e.base.startsWith(stem)
+      && String(e.community || '').startsWith(e.base.slice(0, Math.max(4, e.base.length - 2))) && /міськ/u.test(String(e.community || '')));
+    districtCentres.set(key, c?.coords || null);
+  }
+  return districtCentres.get(key);
+}
+let osmByName = null;
+function checkedCoords(entry) {
+  // лише центри громад (смт, міста): для села за 60 км від райцентру OSM-тезка біля райцентру — найімовірніше інше село
+  const base = String(entry.base || '');
+  if (!base || !String(entry.community || '').startsWith(base.slice(0, Math.max(4, base.length - (base.length >= 7 ? 2 : 1))))) return entry.coords;
+  const centre = entry.district ? districtCentre(entry) : null;
+  if (!centre) return entry.coords;
+  const own = distanceKm(entry.coords, centre);
+  if (own <= 50) return entry.coords;
+  if (!osmByName) {
+    osmByName = new Map();
+    for (const p of OSM_PLACES) {
+      const k = normalize(Array.isArray(p[0]) ? p[0][0] : p[0]) + '|' + p[3];
+      if (!osmByName.has(k)) osmByName.set(k, []);
+      osmByName.get(k).push([p[1], p[2]]);
+    }
+  }
+  const alt = (osmByName.get(entry.base + '|' + entry.region) || []).map((c) => ({ c, d: distanceKm(c, centre) })).sort((a, b) => a.d - b.d)[0];
+  if (!alt || alt.d >= own * 0.6 || alt.d > 45) return entry.coords;
+  // стара точка біля міста (≤12 км) — найпевніше, справжнє місце з хибним районом («Дубляни» під Львовом): не рухаємо
+  const nearTown = GAZETTEER.some((e) => e !== entry && e.region === entry.region && e.coords && /міськ/u.test(String(e.community || ''))
+    && String(e.community || '').startsWith(String(e.base || '').slice(0, 4)) && distanceKm(e.coords, entry.coords) <= 12);
+  return nearTown ? entry.coords : alt.c;
+}
+
 function result(entry, method, score = null) {
-  const [lat, lon] = entry.coords || [];
+  const [lat, lon] = checkedCoords(entry) || [];
   if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
   // На мапу йде чиста назва, без «(район, громада)» з довідника.
   // (у кількох записах перед дужкою стоїть зайва крапка: «Солоне .(Якимівський район…)»)

@@ -350,3 +350,67 @@ test('«Мінус» про групу ×2 — збито одну, друга �
   assert.equal(live(state).length, 1);
   assert.equal(live(state)[0].count, 1);
 });
+
+test('«Від Долинського на Хортицький» у гілці: Долинське — тезка далеко, точку ігноруємо, але курс на Хортицький застосовуємо', () => {
+  const Z = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'eyes', id: 1, region: Z, text: 'Реактив повз Василівку на Дніпрорудне',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Z, location_name: 'Василівка', coordinates: { lat: 47.44, lon: 35.27 },
+      target_point: 'Дніпрорудне', destination_coordinates: { lat: 47.38, lon: 34.98 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'eyes', id: 3, replyTo: 1, region: Z, text: 'Повз Біленьке вздовж перетину на північ',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Z, location_name: 'Біленьке', coordinates: { lat: 47.625, lon: 35.02 }, course_deg: 0 }] } }, T + 4 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'eyes', id: 2, replyTo: 3, region: Z, text: 'Від Долинського на Хортицький',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Z, location_name: 'Долинське', coordinates: { lat: 46.786, lon: 35.208 },
+      target_point: 'Запоріжжя, Хортицький', destination_coordinates: { lat: 47.83, lon: 35.05 } }] } }, T + 7 * 60_000));
+  const m = live(state);
+  assert.equal(m.length, 1);
+  assert.ok(m[0].destination && haversineKm(m[0].destination, { lat: 47.83, lon: 35.05 }) < 2, JSON.stringify(m[0].destination));
+  assert.ok(positionAt(m[0], T + 7 * 60_000).lat > 47.4);
+});
+
+test('«Другий реактив вилетів в глиб Дніпропетровщини» — друга ціль каналу; дніпровський «з південного сходу на Малософіївку» — вона ж', () => {
+  const Z = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'eyes', id: 1, region: Z, text: 'Реактив повз Василівку на Дніпрорудне',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Z, location_name: 'Василівка', coordinates: { lat: 47.44, lon: 35.27 },
+      target_point: 'Дніпрорудне', destination_coordinates: { lat: 47.38, lon: 34.98 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'eyes', id: 2, region: Z, text: 'Новий реактив з під Енергодару на Стрюківку',
+    ai: { targets: [{ ...course(JT, Z, 'Стрюківка', 47.67, 34.89), from_location: 'Енергодар', status: 'новий' }] } }, T + 60_000));
+  const second = live(state).find((m) => m.targetPoint === 'Стрюківка' || m.destination?.label === 'Стрюківка');
+  assert.ok(second);
+  ({ state } = processIngest(state, { channelId: 'eyes', id: 3, region: Z, text: 'Другий реактив вилетів в глиб Дніпропетровщини',
+    ai: { targets: [course(JT, Z, 'Дніпропетровська область', 48.45, 34.98)] } }, T + 6 * 60_000));
+  assert.equal(state.markers[second.id].destination?.label, 'Дніпропетровська область');
+  ({ state } = processIngest(state, { channelId: 'eyes_dnipro', id: 4, region: D, text: 'Реактив з південного сходу курсом на Малософіївку',
+    ai: { targets: [course(JT, D, 'Малософіївка', 48.18, 34.14)] } }, T + 7 * 60_000));
+  assert.equal(live(state).length, 2);
+  assert.equal(state.markers[second.id].destination?.label, 'Малософіївка');
+});
+
+test('зведення «Дніпропетровщина: →Томаківка», за 2 хв обласний «Новий реактивний повз Новопокровку» — та сама ціль', () => {
+  let { state } = processIngest(createState(), { channelId: 'kudy_letyt', id: 1, region: null, text: '**Дніпропетровщина: **Реактивний БпЛА курсом на Томаківку',
+    ai: { targets: [course(JT, D, 'Томаківка', 47.81, 34.75)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 2, region: D, text: 'Новий реактивний повз Новопокровку на Солоне',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: D, location_name: 'Новопокровка', coordinates: { lat: 48.06, lon: 34.62 },
+      target_point: 'Солоне', destination_coordinates: { lat: 48.20, lon: 34.87 }, status: 'новий' }] } }, T + 2 * 60_000));
+  assert.equal(live(state).length, 1);
+});
+
+test('«Реактив північним перетином на Дніпропетровщину» біля Вільнянська — курс на північ, не назад до середини між областями', () => {
+  const Z = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'eyes', id: 1, region: Z, text: 'Реактив повз Вільнянськ',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Z, location_name: 'Вільнянськ', coordinates: { lat: 47.94, lon: 35.43 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'eyes', id: 2, replyTo: 1, region: Z, text: 'Реактив північним перетином на Дніпропетровщину',
+    ai: { targets: [{ ...course(JT, Z, 'Дніпропетровська область', 47.86, 35.30), oblast_coordinates: { lat: 48.45, lon: 34.98 } }] } }, T + 60_000));
+  const m = live(state)[0];
+  assert.ok(m.destination.lat > 48.2, JSON.stringify(m.destination));
+});
+
+test('Radar_Dnipra «Цей на Запоріжжя», за 3 хв запорізький «Новий на Хортицький» — та сама ціль («новий» для іншого каналу)', () => {
+  const Z = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'Radar_Dnipra', id: 1, region: D, text: 'Новий реактивний повз Солоне',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: D, location_name: 'Солоне', coordinates: { lat: 48.20, lon: 34.87 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 2, replyTo: 1, region: D, text: 'Цей на Запоріжжя',
+    ai: { targets: [course(JT, D, 'Запоріжжя', 47.84, 35.14)] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'eyes', id: 3, region: Z, text: 'Новий на Долинське/Хортицький',
+    ai: { targets: [{ ...course(JT, Z, 'Запоріжжя, Хортицький', 47.83, 35.05), status: 'новий' }] } }, T + 4 * 60_000));
+  assert.equal(live(state).length, 1);
+});

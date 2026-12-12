@@ -85,7 +85,9 @@ if (cmd === 'new') {
   const msgs = readMessages();
   // --shift: уся порція зсувається в часі так, щоб останнє повідомлення було «щойно» — проміжки між ними зберігаються
   const lastDate = Math.max(0, ...labels.map((l) => Number(msgs.get(l.ref)?.date) || 0));
-  const shift = process.argv.includes('--shift') && lastDate ? Math.max(0, Math.floor(Date.now() / 1000) - 30 - lastDate) : 0;
+  // (останнє повідомлення свіже, <30 с — зсуву немає, але й притискати до «хвилина тому» не можна: це стискало 5 хв руху в секунди)
+  const shifting = process.argv.includes('--shift') && lastDate > 0;
+  const shift = shifting ? Math.max(0, Math.floor(Date.now() / 1000) - 30 - lastDate) : 0;
   for (const label of labels) {
     const p = msgs.get(label.ref);
     if (!p) { console.log(`✗ ${label.ref}: немає в логу`); continue; }
@@ -94,10 +96,12 @@ if (cmd === 'new') {
     const files = (p.media || []).filter((m) => m?.path).map((m) => path.resolve(root, 'telegram-ingest', m.path));
     Object.defineProperty(analysis, 'imageFiles', { value: files, enumerable: false });
     // свіжий час: щоб ціль була жива на мапі, навіть якщо розбір трохи запізнився
-    const payload = { ...p, date: shift ? (Number(p.date) || 0) + shift : Math.max(Number(p.date) || 0, Math.floor(Date.now() / 1000) - 60), media: [] };
+    const payload = { ...p, date: shifting ? (Number(p.date) || 0) + shift : Math.max(Number(p.date) || 0, Math.floor(Date.now() / 1000) - 60), media: [] };
     const ctx = await context(String(p.channelId));
     const resolved = await resolveTargets(analysis, payload, ctx, {
       resolveName,
+      // як у pipeline: тезки звіряємо з живими цілями всіх каналів (карта — лише свого)
+      liveContext: files.length ? ctx : await context(''),
       onUnresolved: (t, r) => console.log(`   ⚠ не знайдено «${t.location_name || t.target_point}»: ${r.reason}`),
     });
     fs.mkdirSync(path.dirname(teacherLog), { recursive: true });

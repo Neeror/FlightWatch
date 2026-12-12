@@ -538,7 +538,10 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
       const span = dest && m.position ? haversineKm(m.position, dest) : 0;
       // фікс уже ЗА пунктом призначення (далі від старту, ніж пункт): ціль лише з курсом туди не могла так далеко проскочити
       const pastDest = dest && m.position && haversineKm(m.position, position) > span;
-      if (dest && haversineKm(dest, position) > (pastDest ? 15 : Math.max(30, span * 0.5))) continue;
+      // …але щойно (≤6 хв) поставлена з рядка зведення загального каналу «Дніпропетровщина: →Томаківка» (старт — здогад від фронту),
+      // а обласний за 2 хв: «Новий реактивний повз Новопокровку» (29 км за Томаківкою) — це вона, «новий» лише для області
+      const guessed = !m.speedMeasured && at - (m.createdAt || 0) <= 6 * 60_000 && target?.region && oblastKey(m.region) === oblastKey(target.region);
+      if (dest && haversineKm(dest, position) > (pastDest ? (guessed ? 35 : 15) : Math.max(30, span * 0.5))) continue;
     }
     const here = guessAt(m, at) || m.position;
     // стара база (точка останнього оновлення) — лише з штрафом за пройдене відтоді: ціль, що вже відлетіла на 20 км,
@@ -988,8 +991,11 @@ function applyFix(marker, position, publishedAt, source, explicitSpeed, explicit
   // «курсом на Брусилів», а далі «Коростишів» — точка вже за Брусиловом (по той бік від старту): X пройдено
   const beyond = dest && from && haversineKm(position, dest) > 5 && haversineKm(from, dest) > 5
     && angleDiff(initialBearing(from, dest), initialBearing(dest, position)) < 75;
-  if (dest && from && !errKm && (beyond || (previous && haversineKm(position, dest) > haversineKm(previous, dest) + 5))) {
-    const next = (marker.waypoints || []).find((w) => haversineKm(position, w) < haversineKm(from, w));
+  // «Повз Біленьке вздовж перетину на північ», а пункт (Дніпрорудне) — на південь: явний курс від пункту скасовує його
+  const turnedAway = dest && Number.isFinite(Number(explicitBearing)) && haversineKm(position, dest) > 5
+    && angleDiff((Number(explicitBearing) + 360) % 360, initialBearing(position, dest)) > 100;
+  if (dest && (turnedAway || (from && !errKm && (beyond || (previous && haversineKm(position, dest) > haversineKm(previous, dest) + 5))))) {
+    const next = (marker.waypoints || []).find((w) => !from || haversineKm(position, w) < haversineKm(from, w));
     marker.waypoints = next ? (marker.waypoints || []).slice(marker.waypoints.indexOf(next) + 1) : [];
     marker.destination = next || null;
     marker.passedDestAt = publishedAt;
@@ -1439,7 +1445,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
       continue;
     }
     const explicitPosition = normalizePosition(target.coordinates || target.position);
-    const destination = normalizePosition(target.destination_coordinates || target.destination || target.target_point_coordinates);
+    let destination = normalizePosition(target.destination_coordinates || target.destination || target.target_point_coordinates);
     const explicitSpeed = target.speed_kmh ?? target.speedKmh;
     const explicitBearing = target.course_deg ?? target.courseDeg ?? target.bearing;
 
@@ -1521,8 +1527,8 @@ export function processIngest(inputState, payload, now = Date.now()) {
       continue;
     }
 
-    const mode = rawMode || (explicitPosition ? 'over' : destination ? 'course' : 'unknown');
-    const position = explicitPosition || normalizeRoute(target.route_coordinates)[0] || null;
+    let mode = rawMode || (explicitPosition ? 'over' : destination ? 'course' : 'unknown');
+    let position = explicitPosition || normalizeRoute(target.route_coordinates)[0] || null;
     const waypoints = (Array.isArray(target.waypoints_coordinates) ? target.waypoints_coordinates : [])
       .map(normalizePosition).filter(Boolean).slice(0, 8);
 
@@ -1541,9 +1547,9 @@ export function processIngest(inputState, payload, now = Date.now()) {
       } else if (km > limit && viaReply) {
         // Гілка відповідей веде ту саму ціль, а назва знайшлась як село-тезка далеко: точку ігноруємо.
         logs.push(`reply jump ${byId.id} ${Math.round(km)} km — position ignored`);
-        noteMessage(byId, payload);
-        claimed.add(byId.id);
-        continue;
+        // «Від Долинського на Хортицький»: точка — тезка, але курс у гілці той самий — веде далі
+        if (!destination) { noteMessage(byId, payload); claimed.add(byId.id); continue; }
+        position = null; mode = 'course';
       }
       else if (km > limit) { logs.push(`id jump ${byId.id} ${Math.round(km)} km — new target`); byId = null; }
     }
@@ -1656,6 +1662,45 @@ export function processIngest(inputState, payload, now = Date.now()) {
           }
           marker = hit; chained = true;
           logs.push(`same oblast → ${hit.id}`);
+        }
+      }
+      if (!marker && destination && OBLAST_DEST_RE.test(String(target.target_point || target.targetPoint || '')) && !normalizePosition(target.coordinates)) {
+        // «Другий реактив вилетів в глиб Дніпропетровщини»: обласний канал веде кілька цілей — «перший/другий» за порядком появи
+        const ord = /(?:^|[^а-яіїєґ'’])друг(?:ий|ого)(?=$|[^а-яіїєґ'’])/iu.test(String(payload.text || '')) ? 1
+          : /(?:^|[^а-яіїєґ'’])перш(?:ий|ого)(?=$|[^а-яіїєґ'’])/iu.test(String(payload.text || '')) ? 0 : -1;
+        const channel = String(payload.channelId ?? '');
+        const own = ord >= 0 && isRegionalSource(payload) ? liveMarkers(state)
+          .filter((m) => !claimed.has(m.id) && kindFits(m.kind, kindOf(target)) && !typeClash(m, target) && at - (m.lastSeenAt || 0) <= 15 * 60_000
+            && (m.messages || []).some((r) => r.startsWith(channel + ':')))
+          .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0)) : [];
+        if (own.length >= 2 && own[ord]) { marker = own[ord]; chained = true; logs.push(`ordinal ${ord + 1} of channel → ${marker.id}`); }
+      }
+      // Сусідній канал щойно сказав «вилетів в глиб Дніпропетровщини», а дніпровський пише «Реактив з південного сходу на Малософіївку»:
+      // це та сама ціль, яку чекали (одна така, свіжа, недалеко), а не нова з-за кордону
+      if (!marker && destination && isRegionalSource(payload) && !saysNew(payload, target) && target.region) {
+        const incoming = liveMarkers(state).filter((m) => !claimed.has(m.id) && kindFits(m.kind, kindOf(target)) && !typeClash(m, target)
+          && m.destination?.label && OBLAST_DEST_RE.test(m.destination.label) && oblastKey(m.destination.label) === oblastKey(target.region)
+          && oblastKey(m.region) !== oblastKey(target.region) && at - (m.courseAt || m.lastSeenAt || 0) <= 12 * 60_000
+          && haversineKm(guessAt(m, at) || m.position, destination) <= 150);
+        if (incoming.length === 1) { marker = incoming[0]; chained = true; logs.push(`incoming → ${marker.id}`); }
+      }
+      // Дніпровський канал веде реактивний «Цей на Запоріжжя», за кілька хвилин запорізький: «Новий на Долинське/Хортицький» —
+      // «новий» лише для запорізького каналу: та сама ціль, якщо вона одна, свіжа, з чужої області й летить у це ж місто (≤25 км)
+      if (!marker && destination && isRegionalSource(payload) && target.region && !normalizePosition(target.coordinates)) {
+        const channel = String(payload.channelId ?? '');
+        const handed = liveMarkers(state).filter((m) => !claimed.has(m.id) && kindFits(m.kind, kindOf(target)) && !typeClash(m, target)
+          && !(m.messages || []).some((r) => r.startsWith(channel + ':')) && oblastKey(m.region) !== oblastKey(target.region)
+          && m.destination && !OBLAST_DEST_RE.test(m.destination.label || '') && haversineKm(m.destination, destination) <= 25
+          && at - (m.courseAt || m.lastSeenAt || 0) <= 10 * 60_000 && haversineKm(guessAt(m, at) || m.position, destination) <= 60);
+        if (handed.length === 1) { marker = handed[0]; chained = true; logs.push(`handed over → ${marker.id}`); }
+      }
+      // «на Дніпропетровщину»: точка між центрами областей позаду цілі (вона вже біля межі) — курс на центр області, а не назад
+      const oblastCentre = normalizePosition(target.oblast_coordinates);
+      if (marker && destination && oblastCentre) {
+        const here = guessAt(marker, at) || marker.position;
+        if (here && (haversineKm(here, destination) < 15 || angleDiff(initialBearing(here, destination), initialBearing(here, oblastCentre)) > 60)) {
+          destination = oblastCentre;
+          logs.push(`oblast course ${marker.id}: midpoint behind — to oblast centre`);
         }
       }
       if (!marker) {

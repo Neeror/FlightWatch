@@ -202,10 +202,12 @@ export function channelAwareResolver(resolveName, channelRegion, context = []) {
       if (osmNear && distanceKm(near, osmNear.coordinates) <= 40 && (far > 80 || distanceKm(near, osmNear.coordinates) * 2 < far)) return osmNear;
     }
     // Без надійного якоря: однойменні пункти області — той, біля якого вже летить жива ціль (≤40 км), а знайдений далеко (>80 км)
-    if (found?.ok && livePoints.length && !['landmark', 'major-city', 'regional-verified'].includes(found.method) && closestLive(found.coordinates) > 80) {
+    if (found?.ok && livePoints.length && !['landmark', 'major-city', 'regional-verified'].includes(found.method) && closestLive(found.coordinates) > 50) {
+      // (або ближче, 50–80 км, коли тезка зовсім поруч з ціллю, ≤20 км: «Юрківка» біля Текучі, а не під Звенигородкою)
+      const far = closestLive(found.coordinates);
       const twins = findOsmNamesakes(name, regions).filter((t) => distanceKm(t.coordinates, found.coordinates) > 20);
       const best = twins.map((t) => ({ t, d: closestLive(t.coordinates) })).sort((a, b) => a.d - b.d)[0];
-      if (best && best.d <= 40) return best.t;
+      if (best && (far > 80 ? best.d <= 40 : best.d <= 20)) return best.t;
     }
     // Ціль-«якір» далеко від міста, але назва — і район міста, і село: беремо ближче до якоря.
     // Якір буває хибним (сусідня область, попередня помилка) — тож лише порівняння, не заборона.
@@ -314,6 +316,8 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
         const homeName = canonicalRegion(payload?.region) || (region !== dest.matchedName ? region : null);
         const home = homeName && homeName !== dest.matchedName ? regionCentroid(homeName) : null;
         if (home) {
+          // центр самої області — для цілі, що вже пройшла середину («північним перетином на Дніпропетровщину» біля Вільнянська)
+          cleaned.oblast_coordinates = { ...dest.coordinates };
           dest = { ...dest, coordinates: { lat: (home.lat + dest.coordinates.lat) / 2, lon: (home.lon + dest.coordinates.lon) / 2 } };
           if (!target.from_location) cleaned.from_coordinates = { lat: home.lat, lon: home.lon };
         }

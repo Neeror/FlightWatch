@@ -26,3 +26,16 @@ test('«Полтавщина: →Семенівка» — полтавська, 
   const hit = await channelAwareResolver(offline, null, [])('Семенівка', { region: 'Полтавська область' }, null, { asDestination: true, trusted: false });
   assert.ok(hit.coordinates.lon > 32 && hit.coordinates.lon < 35, JSON.stringify(hit.coordinates));
 });
+
+test('«Юрківка» в черкаському каналі, ціль біля Текучі — Юрківка поруч (≤20 км), а не під Звенигородкою за 85 км', async () => {
+  const ctx = [{ id: 'm-68', kind: 'jet', position: { lat: 48.49, lon: 30.21 }, region: 'Черкаська область' }];
+  const hit = await channelAwareResolver(offline, 'Черкаська область', ctx)('Юрківка', { region: 'Черкаська область' }, null, { asDestination: false, trusted: true });
+  assert.ok(hit.coordinates.lon < 30.5, JSON.stringify(hit.coordinates));
+});
+
+test('довідник: «Тростянець (Гайсинський район)» з хибними координатами під Вінницею — смт біля Гайсина; «Дубляни» під Львовом лишаються', () => {
+  const t = findLocation('Тростянець', 'Вінницька область');
+  assert.ok(t.coordinates.lat < 48.7, JSON.stringify(t.coordinates));
+  const d = findLocation('Дубляни', 'Львівська область');
+  assert.ok(Math.abs(d.coordinates.lat - 49.90) < 0.05, JSON.stringify(d.coordinates));
+});

@@ -21,3 +21,8 @@ test('«на Кринички» від Томаківки — селище, це
     { lat: 47.97, lon: 34.74 }, { asDestination: true, trusted: true });
   assert.ok(Math.abs(hit.coordinates.lat - 48.38) < 0.05, JSON.stringify(hit.coordinates));
 });
+
+test('«Полтавщина: →Семенівка» — полтавська, а не житомирська Семенівка (центр громади за 400 км)', async () => {
+  const hit = await channelAwareResolver(offline, null, [])('Семенівка', { region: 'Полтавська область' }, null, { asDestination: true, trusted: false });
+  assert.ok(hit.coordinates.lon > 32 && hit.coordinates.lon < 35, JSON.stringify(hit.coordinates));
+});

@@ -227,7 +227,8 @@ export function channelAwareResolver(resolveName, channelRegion, context = []) {
     if (!found?.ok || (found.entry && found.method !== 'regional-verified' && found.method !== 'landmark' && !isCommunityCentre(found.entry))) {
       const all = findLocation(name, null);
       const centres = (all?.variants || (all?.ok && all.entry ? [all.entry] : [])).filter((v) => v.region !== found?.entry?.region && isCommunityCentre(v)
-        && (!centre || distanceKm({ lat: v.coords[0], lon: v.coords[1] }, centre) <= 150));
+        // від центру області каналу або (загальний канал) області рядка: «Полтавщина: →Семенівка» — не житомирська за 400 км
+        && [centre, region ? regionCentroid(canonicalRegion(region)) : null].filter(Boolean).every((c) => distanceKm({ lat: v.coords[0], lon: v.coords[1] }, c) <= 150));
       if (centres.length === 1) {
         const v = centres[0];
         return { ok: true, entry: v, coordinates: { lat: v.coords[0], lon: v.coords[1] }, matchedName: name, method: 'community-centre' };

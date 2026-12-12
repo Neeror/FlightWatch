@@ -166,3 +166,106 @@ test('«Суми, Хімпром» — місце в місті з довідн�
   assert.ok(hit?.ok);
   assert.ok(haversineKm(hit.coordinates, { lat: 50.8775, lon: 34.8852 }) < 1);
 });
+
+test('гілка «Завертає вздовж перетину на Північ» — ціль повертає на північ з того місця, де вона є, і летить далі (не 8 км)', () => {
+  const Zp = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'eyes_everywhere_ua', id: 1, region: Zp, text: 'Через Василівку на Енергодар',
+    ai: { targets: [{ ...course(JT, Zp, 'Енергодар', 47.5, 34.66), mode: 'over', coordinates: { lat: 47.44, lon: 35.27 } }] } }, T);
+  const id = live(state)[0].id;
+  const before = positionAt(state.markers[id], T + 4 * 60_000);
+  ({ state } = processIngest(state, { channelId: 'eyes_everywhere_ua', id: 2, replyTo: 1, region: Zp, text: 'Завертає вздовж перетину на Північ',
+    ai: { targets: [{ type: JT, mode: 'touch', count: 1, region: Zp, target_id: id, course_deg: 0 }] } }, T + 4 * 60_000));
+  const m = state.markers[id];
+  assert.equal(live(state).length, 1);
+  assert.ok(haversineKm(m.position, before) < 1, 'без стрибка');
+  const later = positionAt(m, T + 7 * 60_000);
+  assert.ok(later.lat - before.lat > 0.12, 'летить на північ далі ніж 8 км');
+  assert.ok(Math.abs(later.lon - before.lon) < 0.03);
+});
+
+test('«**Одещина: **Реактивний БпЛА курсом на Березівку Реактивний БпЛА курсом на Подільськ …» — кожен рядок окрема ціль', () => {
+  const O = 'Одеська область';
+  const text = '**Одещина: **Реактивний БпЛА курсом на Березівку Реактивний БпЛА курсом на Подільськ Реактивний БпЛА курсом на Кодиму ** Запорізька область: **Реактивний БпЛА курсом на Запоріжжя ** Харківщина: **Реактивний БпЛА курсом на Барвінкове';
+  const rows = [course(JT, O, 'Березівка', 47.99, 29.36), course(JT, O, 'Подільськ', 47.74, 29.53), course(JT, O, 'Кодима', 48.09, 29.12),
+    course(JT, 'Запорізька область', 'Запоріжжя', 47.84, 35.14), course(JT, K, 'Барвінкове', 48.9, 37.02)];
+  assert.equal(mergeSiblingCourses(rows, text).length, 5);
+});
+
+test('«✈️Одещина: →Березівка/р-н; →Подільськ/Вінниччина; →Кодима/Вінниччина» — три цілі', () => {
+  const O = 'Одеська область';
+  const text = '✈️Запорізька обл.: →Запоріжжя/р-н. ✈️Харківщина: →Барвінкове/Близнюки. ✈️Одещина: →Березівка/р-н; →Подільськ/Вінниччина; →Кодима/Вінниччина.';
+  const rows = [course('БпЛА', 'Запорізька область', 'Запоріжжя', 47.84, 35.14), course('БпЛА', K, 'Барвінкове', 48.9, 37.02),
+    course('БпЛА', O, 'Березівка', 47.99, 29.36), course('БпЛА', O, 'Подільськ', 47.74, 29.53), course('БпЛА', O, 'Кодима', 48.09, 29.12)];
+  assert.equal(mergeSiblingCourses(rows, text).length, 5);
+});
+
+test('ціль лише з курсом («+ на Савинці», старт — здогад від кордону): карта ставить її туди, де вона справді (під Ізюмом)', () => {
+  let { state } = processIngest(createState(), { channelId: 'monitor1654', id: 1, region: K, text: '+ Реактивний БПЛА на Савинці⚠️',
+    ai: { targets: [course(JT, K, 'Савинці', 49.4, 37.06, { status: '+' })] } }, T);
+  const id = live(state)[0].id;
+  assert.ok(state.markers[id].approx);
+  ({ state } = processIngest(state, { channelId: 'StrategicaviationT', id: 2, region: null, text: '⚠️ Приблизна ситуація',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, coordinates: { lat: 49.13, lon: 37.25 }, position_source: 'map', position_error_km: 20, map_snapshot: true, course_deg: 0 }] } }, T + 2 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(state.markers[id].approx, false, 'місце більше не здогад');
+  // без телепорту: маркер плавно доганяє справжню ціль (вона за 3 хв пролетіла ~25 км на північ від іконки)
+  assert.ok(haversineKm(positionAt(state.markers[id], T + 5 * 60_000), { lat: 49.35, lon: 37.25 }) < 30);
+});
+
+test('зведення «🔻Реактивний на Шевченкове» після гілки «далі на Балаклію» — курс назад на пройдений пункт не повертаємо', () => {
+  let { state } = processIngest(createState(), { channelId: 'monitor1654', id: 1, region: K, text: 'Реактивний БПЛА на Шевченкове⚠️',
+    ai: { targets: [{ ...course(JT, K, 'Шевченкове', 49.69, 37.17), mode: 'over', coordinates: { lat: 49.47, lon: 37.09 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'monitor1654', id: 2, replyTo: 1, region: K, text: 'Далі на Балаклію⚠️',
+    ai: { targets: [course(JT, K, 'Балаклія', 49.46, 36.86)] } }, T + 4 * 60_000));
+  const id = live(state)[0].id;
+  assert.equal(state.markers[id].destination.label, 'Балаклія');
+  ({ state } = processIngest(state, { channelId: 'monitor1654', id: 3, region: K, text: '**Наразі в області** 🔻Реактивний БПЛА на Шевченкове⚠️',
+    ai: { targets: [course(JT, K, 'Шевченкове', 49.69, 37.17, { status: 'наразі' })] } }, T + 8 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(state.markers[id].destination.label, 'Балаклія');
+});
+
+test('загальний канал: «Одещина: →Подільськ», за 10 хв «Вінниччина: →Дзиґівка» — та сама ціль летить далі', () => {
+  const O = 'Одеська область', V = 'Вінницька область';
+  let { state } = processIngest(createState(), { channelId: 'kudy_letyt', id: 1, region: null, text: '**Одещина: **Реактивний БпЛА курсом на Подільськ',
+    ai: { targets: [course(JT, O, 'Подільськ', 47.74, 29.53)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, region: null, text: '**Вінниччина: ** Реактивний БпЛА курсом на Дзиґівку',
+    ai: { targets: [course(JT, V, 'Дзигівка', 48.39, 28.75)] } }, T + 10 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].destination.label, 'Дзигівка');
+});
+
+test('…але ціль, що летить в інший бік, — не вона', () => {
+  const O = 'Одеська область', V = 'Вінницька область';
+  let { state } = processIngest(createState(), { channelId: 'kudy_letyt', id: 1, region: null, text: '**Одещина: **Реактивний БпЛА курсом на Березівку',
+    ai: { targets: [course(JT, O, 'Березівка', 47.99, 29.36, { course_deg: 160 })] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, region: null, text: '**Вінниччина: ** Реактивний БпЛА курсом на Дзиґівку',
+    ai: { targets: [course(JT, V, 'Дзигівка', 48.39, 28.75)] } }, T + 10 * 60_000));
+  assert.equal(live(state).length, 2);
+});
+
+test('зведення з одним рядком «на Шевченкове» лишає ту ціль, що летить туди зараз, а не ту, що його вже пройшла', () => {
+  let { state } = processIngest(createState(), { channelId: 'monitor1654', id: 1, region: K, text: 'Реактивний БПЛА на Шевченкове⚠️',
+    ai: { targets: [{ ...course(JT, K, 'Шевченкове', 49.69, 37.17), mode: 'over', coordinates: { lat: 49.6, lon: 37.3 } }] } }, T);
+  const a = live(state)[0].id;
+  ({ state } = processIngest(state, { channelId: 'monitor1654', id: 2, replyTo: 1, region: K, text: 'Далі на Пролісне⚠️',
+    ai: { targets: [course(JT, K, 'Пролісне', 49.75, 36.85)] } }, T + 3 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'monitor1654', id: 3, region: K, text: '+ Реактивний БПЛА на Шевченкове⚠️',
+    ai: { targets: [{ ...course(JT, K, 'Шевченкове', 49.69, 37.17, { status: '+' }), mode: 'over', coordinates: { lat: 49.45, lon: 37.1 } }] } }, T + 4 * 60_000));
+  const b = live(state).find((m) => m.id !== a).id;
+  ({ state } = processIngest(state, { channelId: 'monitor1654', id: 4, region: K, text: '**Наразі в області** 🔻Реактивний БПЛА на Шевченкове⚠️',
+    ai: { targets: [course(JT, K, 'Шевченкове', 49.69, 37.17, { status: 'наразі' })] } }, T + 6 * 60_000));
+  assert.notEqual(state.markers[b].status, 'deleted', 'та, що летить на Шевченкове, лишилась');
+});
+
+test('kudy_letyt: «→Кодима», «→Піщанка», «→Могилів-Подільський» — одна ціль летить далі (той самий канал)', () => {
+  const O = 'Одеська область', V = 'Вінницька область';
+  let { state } = processIngest(createState(), { channelId: 'kudy_letyt', id: 1, region: null, text: '**Одещина: **Реактивний БпЛА курсом на Кодиму',
+    ai: { targets: [course(JT, O, 'Кодима', 48.09, 29.12)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, region: null, text: '**Вінниччина: ** Реактивний БпЛА курсом на Піщанку',
+    ai: { targets: [course(JT, V, 'Піщанка', 48.2, 28.89)] } }, T + 12 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 3, region: null, text: '**Вінниччина: **Реактивний БпЛА курсом на Могилів-Подільський',
+    ai: { targets: [course(JT, V, 'Могилів-Подільський', 48.45, 27.79)] } }, T + 18 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].destination.label, 'Могилів-Подільський');
+});

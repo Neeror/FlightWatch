@@ -1027,7 +1027,7 @@ function loop(now){
         // По шляху від бази: точка призначення, далі наступні міста; після кінця — переліт ≤80 км.
         ({pt,course}=walkPath(anchor,tg.path,travelled,tg.hd,overCap,0.5));
       }else if(travelled>0){
-        pt=destPoint(anchor,tg.hd,Math.min(overCap,8,travelled));
+        pt=destPoint(anchor,tg.hd,Math.min(overCap,tg.marker&&tg.marker.textCourse?overCap:8,travelled));
       }
       const flying=travelled>0;
       const sNow=serverNow();

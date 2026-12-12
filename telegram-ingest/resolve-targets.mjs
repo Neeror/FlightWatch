@@ -386,8 +386,10 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
   // щоб наступне «Вибух» у відповідь на це повідомлення знайшло її.
   for (const row of replyRows) {
     if (row.target_id && !out.some((t) => t.target_id === row.target_id)) {
+      // «Завертає на Північ» — курс без пункту: ціль повертає з того місця, де вона є
+      const course = Number(row.course_deg ?? row.courseDeg);
       out.push({ type: row.type, mode: 'touch', target_id: row.target_id, via_reply: true, region: row.region, count: row.count,
-        mentioned: row.target_point || row.location_name || null });
+        mentioned: row.target_point || row.location_name || null, ...(Number.isFinite(course) && row.course_deg != null ? { course_deg: ((course % 360) + 360) % 360 } : {}) });
     }
   }
   return mergeSiblingCourses(mergeCourseIntoMap(out), payload?.text);
@@ -417,8 +419,12 @@ export function mergeSiblingCourses(rows, text = '') {
   const counted = (String(text || '').match(/(^|[^\p{L}\p{N}])\d+\s?[хx](?=[\s).,]|$)|(^|[^\p{L}\p{N}])\d+\s(?=на\s|в\s|над\s|біля\s|реактив|шахед|ударн|бпла|дрон|молні)/giu) || []).length;
   if (counted >= 2) return rows;
   // «Реактив на Долинське Реактив на Нове Запоріжжя» — тип названо двічі: дві цілі, навіть якщо міста поруч
-  const typed = (String(text || '').match(/(^|[\s.!,;:•▪-])(реактив|шахед|мопед|молні|герань|рбпла|бпла|дрон)/giu) || []).length;
+  // «Реактивний БпЛА» — одна згадка типу, не дві; «**Реактивний» (жирний шрифт) — теж
+  const typed = (String(text || '').match(/(^|[\s.!,;:•▪*-])(реактивн\S*\s+бпла|ударн\S*\s+бпла|реактив|шахед|мопед|молні|герань|рбпла|бпла|дрон)/giu) || []).length;
   if (typed >= 2 && rows.length === typed) return rows;
+  // «✈️Одещина: →Березівка/р-н; →Подільськ/Вінниччина; →Кодима/Вінниччина» — кожна стрілка окрема ціль («→А/Б» — одна, з наступною точкою)
+  const arrows = (String(text || '').match(/→/gu) || []).length;
+  if (arrows >= 2 && rows.length === arrows) return rows;
   for (const row of rows) {
     const free = row.mode === 'course' && !row.coordinates && row.destination_coordinates;
     const host = free && kept.find((k) => k.mode === 'course' && !k.coordinates && k.destination_coordinates

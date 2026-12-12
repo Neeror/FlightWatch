@@ -180,6 +180,18 @@ function haversine(a, b) {
 
 export async function resolvePlace(name, { region = null, near = null, district = null, community = null, entries = undefined } = {}) {
   const local = findLocation(name, region, entries, { near, district, community });
+  // Назви немає в довіднику області рядка, і знайшлось село-тезка в іншій області («Розумівка» запорізька → дніпровська):
+  // спершу шукаємо онлайн саме в цій області
+  if (local.ok && enabled && region && /national/.test(String(local.method || '')) && regionKey(local.entry?.region) !== regionKey(region)) {
+    const key = `${normalizeName(name)}|${regionKey(region)}|own`;
+    let own = cached(key);
+    if (!own) {
+      try { own = await nominatim(name, region, near); } catch { own = null; }
+      store(key, own || { ok: false });
+    }
+    if (own?.ok) return own;
+    return local;
+  }
   if (local.ok) return local;
   if (!enabled) return local;
   if (local.reason !== 'not-found' && local.reason !== 'ambiguous') return local;

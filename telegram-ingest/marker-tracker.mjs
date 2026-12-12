@@ -693,6 +693,30 @@ function sameNamed(marker, target) {
   if (name.length < 4) return false;
   return [marker.destination?.label, marker.targetPoint, ...(marker.waypoints || []).map((w) => w?.name)].some((x) => norm(x) === name);
 }
+/**
+ * Загальний канал веде ціль далі (той самий чи інший канал, і через межу області): «Одещина: →Кодима», «Вінниччина: →Піщанка»,
+ * «→Могилів-Подільський». Ціль уже біля свого пункту (≤25 км), новий пункт — далі по ходу (≤45° від напряму
+ * «попередній пункт → поточний», ≤120 км) — та сама; ближча до нового пункту краща. Ціль, яку веде обласний канал, — ні.
+ */
+function nationalContinuation(state, payload, target, destination, at, claimed) {
+  if (isRegionalSource(payload) || saysNew(payload, target)) return null;
+  const kind = kindOf(target);
+  let best = null, bestGap = Infinity;
+  for (const m of liveMarkers(state)) {
+    if (claimed.has(m.id) || !kindFits(m.kind, kind) || typeClash(m, target) || m.regionalAt || !m.destination) continue;
+    if (at - m.lastSeenAt > 15 * 60_000 || at < m.lastSeenAt - 60_000) continue;
+    const dest = normalizePosition(m.destination);
+    const here = guessAt(m, at) || m.position;
+    if (!dest || !here || haversineKm(here, dest) > 25) continue;
+    const gap = haversineKm(dest, destination);
+    if (gap < 5 || gap > 120) continue;
+    const from = m.prevDest && haversineKm(m.prevDest, dest) > 5 ? m.prevDest : (m.position && haversineKm(m.position, dest) > 5 ? m.position : null);
+    const travel = from ? initialBearing(from, dest) : (m.afterBearing ?? m.bearing);
+    if (!Number.isFinite(travel) || angleDiff(travel, initialBearing(dest, destination)) > 45) continue;
+    if (gap < bestGap) { best = m; bestGap = gap; }
+  }
+  return best;
+}
 function crossChannelCourse(state, payload, target, destination, at, claimed) {
   if (saysNew(payload, target) || freshEntry(state, payload, target, at)) return null;
   const kind = kindOf(target);
@@ -1038,7 +1062,8 @@ function walk(marker, elapsedKm) {
   if (marker.rejoin && !marker.destination && Number.isFinite(marker.afterBearing)) bearing = marker.afterBearing;
   // без пункту призначення (лише фікс з карти чи «над X») далі ніж на 8 км не вгадуємо: ціль могла кружляти,
   // а карта й так приходить із запізненням (користувач 11.12: «біля Межової», а маркер відлетів на 40 км)
-  let over = Math.min(path.length ? cap : Math.min(cap, NO_DEST_DRIFT_KM), path.length ? left * 0.5 : left);
+  // курс словами з гілки («на Північ») — далі звичайні 25 км, а не 8, як для точки з карти
+  let over = Math.min(path.length || (marker.textCourseAt && marker.textCourseAt >= (marker.fix?.at || 0)) ? cap : Math.min(cap, NO_DEST_DRIFT_KM), path.length ? left * 0.5 : left);
   // за кордон (Росія, Білорусь) «далі тим самим курсом» не ведемо: ціль у нас уже не відстежують
   if (over > 0 && Number.isFinite(over)) {
     let ok = 0;
@@ -1246,6 +1271,9 @@ export function processIngest(inputState, payload, now = Date.now()) {
           // «1 від кушугума на Полуторку» — ціль, що летіла на Кушугум / Полуторку (за назвою, навіть не знайденою на мапі)
           const labels = [m.destination?.label, m.targetPoint, ...(m.mentions || [])];
           if (names.some((n) => labels.some((l) => sameName(n, l)))) return 0;
+          // зведення повторює пункт, який ціль уже пройшла (гілка відтоді дала новий) — це вона ж
+          // (слабше за ціль, що летить туди зараз: та має пункт саме тут)
+          if (dest && (m.pastDests || []).some((p) => haversineKm(p, dest) < 1.5)) return 8;
           const d = [];
           if (dest) { if (m.destination) d.push(haversineKm(m.destination, dest)); if (here) d.push(haversineKm(here, dest)); }
           if (pos) { if (here) d.push(haversineKm(here, pos)); if (m.destination) d.push(haversineKm(m.destination, pos)); }
@@ -1334,6 +1362,26 @@ export function processIngest(inputState, payload, now = Date.now()) {
     const rawMode = String(target.mode || '').toLowerCase();
     if (rawMode === 'touch') {
       if (byId && !isDeleted(byId)) { noteMessage(byId, payload, target); byId.lastSeenAt = Math.max(byId.lastSeenAt || 0, at); logs.push(`thread continues ${byId.id}`); }
+      const turn = Number(target.course_deg);
+      if (byId && !isDeleted(byId) && target.course_deg != null && Number.isFinite(turn) && at >= (byId.t0 || 0)) {
+        // гілка каже лише напрямок («Завертає вздовж перетину на Північ»): від того місця, де ціль зараз, тим курсом
+        const here = positionAt(byId, at) || byId.position;
+        if (here) {
+          byId.position = { lat: here.lat, lon: here.lon };
+          byId.t0 = at;
+          byId.destination = null;
+          byId.waypoints = [];
+          byId.bearing = turn;
+          byId.afterBearing = turn;
+          byId.rejoin = false;
+          byId.courseAt = at;
+          byId.textCourseAt = at;
+          byId.textAt = at;
+          byId.updatedAt = now;
+          logs.push(`thread course ${byId.id} → ${Math.round(turn)}°`);
+          events.push(event('marker:update', byId));
+        }
+      }
       continue;
     }
     const explicitPosition = normalizePosition(target.coordinates || target.position);
@@ -1448,7 +1496,8 @@ export function processIngest(inputState, payload, now = Date.now()) {
       const dirFits = (m) => (m && !fromAbroad && headingFits(m, target, destination, at) ? m : null);
       if (!marker && destination && !saysNew(payload, target)) marker = dirFits(sameCourseMarker(state, target, destination, at, claimed));
       // окремий пост з типом цілі в каналі, що веде цю ціль гілкою, — інша ціль
-      if (marker && marker !== byId && isTopLevelTyped(payload) && threadLed(marker, String(payload.channelId ?? ''), at)) marker = null;
+      // (зведення каналу, що зіставило рядок із ціллю його ж гілки, — не окремий пост: ціль та сама)
+      if (marker && marker !== byId && !reserved.has(target) && isTopLevelTyped(payload) && threadLed(marker, String(payload.channelId ?? ''), at)) marker = null;
       // Той самий канал і інше (хоч і близьке) місто — це наступна ланка серії, не повтор.
       let catchUp = null;
       let chained = Boolean(marker && marker !== byId && marker.destination
@@ -1473,6 +1522,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
       if (!marker && destination) {
         marker = dirFits(crossChannelCourse(state, payload, target, destination, at, claimed));
         if (marker) { chained = true; logs.push(`cross-channel → ${marker.id}`); }
+        if (!marker) {
+          marker = dirFits(nationalContinuation(state, payload, target, destination, at, claimed));
+          if (marker) { chained = true; logs.push(`national continues → ${marker.id}`); }
+        }
         // Загальний канал дав групу «3х на Городню», обласний пише про одну з них — відщеплюємо її, решта групи летить далі.
         const rowCount = parseCount(target.count);
         if (marker && (marker.count || 1) > rowCount && isRegionalSource(payload) && !regionalFresh(marker, at)) {
@@ -1625,6 +1678,15 @@ export function processIngest(inputState, payload, now = Date.now()) {
       }
       revive(marker, at);
       upgradeType(marker, target);
+      // Зведення («Наразі в області: 🔻Реактивний на Шевченкове») повторює пункт, який ціль уже пройшла, хоча гілка після того
+      // написала новий («далі на Балаклію») — курс не повертаємо назад (11.12/12.12, monitor1654)
+      if (destination && regionSummary(payload) && (marker.pastDests || []).some((p) => haversineKm(p, destination) < 1.5)) {
+        logs.push(`summary repeats passed point for ${marker.id} — course kept`);
+        marker.lastSeenAt = Math.max(marker.lastSeenAt || 0, at);
+        noteMessage(marker, payload, target);
+        claimed.add(marker.id);
+        continue;
+      }
       // ціль веде обласний канал — курс загального каналу не ланка його ланцюжка (не міняє швидкість і попередній пункт)
       const nationalOverLead = !isRegionalSource(payload) && regionalFresh(marker, at) && inLeadRegion(marker, target);
       if (chained && marker.destination && destination && !nationalOverLead) {
@@ -1657,6 +1719,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
           }
         }
         marker.prevDest = oldDest;
+        if (oldDest) marker.pastDests = [...(marker.pastDests || []), { lat: oldDest.lat, lon: oldDest.lon }].slice(-6);
         logs.push(`course chain ${marker.id}: ${marker.destination.label || '?'} → ${target.target_point || target.targetPoint || '?'}`);
       }
       // Обласний канал щойно показав ціль (карта, «над X») без пункту, а загальний пише «курсом на» місце, де вона вже є
@@ -1767,9 +1830,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
         continue;
       }
       upgradeType(marker, target);
-      const textFresh = marker.textAt && at - marker.textAt < TRACKER_CONFIG.snapshotTextGraceMs;
+      // місце цілі, відомої лише з курсом (старт від кордону — здогад), карта виправляє: текст вів лише курс, не місце
+      const textFresh = !marker.approx && marker.textAt && at - marker.textAt < TRACKER_CONFIG.snapshotTextGraceMs;
       const fromMap = target.map_snapshot || target.position_source === 'map';
-      const followOnly = (fromMap && textFresh) || (!isRegionalSource(payload) && regionalFresh(marker, at) && inLeadRegion(marker, target));
+      const followOnly = (fromMap && textFresh) || (!isRegionalSource(payload) && regionalFresh(marker, at) && inLeadRegion(marker, target) && !(fromMap && marker.approx));
       keepLead = followOnly && !isRegionalSource(payload) && regionalFresh(marker, at) && inLeadRegion(marker, target);
       // «Реактивний на Житомир повз Коростишів»: загальний канал підтверджує місце, яке дав обласний,
       // і каже, куди ціль летить далі — курс оновлюємо (місце лишається обласне).
@@ -2034,6 +2098,8 @@ export function serializeMarkers(state, now = Date.now()) {
         // решта шляху від поточної точки — клієнт веде ціль по ній
         path: futurePathFrom(marker, now),
         bearing: headingFor(marker, now),
+        // курс словами з гілки без пункту: клієнт веде далі до 25 км, а не 8
+        textCourse: Boolean(marker.textCourseAt && marker.textCourseAt >= (marker.fix?.at || 0)),
         speedKmh: marker.speedKmh || 0,
         t0: now,
         serverTime: now,

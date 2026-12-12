@@ -717,6 +717,13 @@ import { corridorBearing } from './default-routes.mjs';
 import { FRONT_LINE as FRONT_LINE_LONLAT } from '../public/data/front-line.js';
 const FRONT_LINE = FRONT_LINE_LONLAT.map(([lon, lat]) => ({ lat, lon }));
 /** Найближча точка ламаної. */
+// «з ТОТ на X» (користувач 12.12): ціль уже перетнула фронт і летить нашим боком — точка заходу на лінії фронту біля X
+const FROM_TOT_RE = /(^|[^\p{L}])(тот|окупован)/iu;
+function totEntry(destination) {
+  const f = destination ? nearestOnLine(FRONT_LINE, destination) : null;
+  if (!f || f.km > 80) return null;
+  return destinationPoint(f.point, initialBearing(f.point, destination), Math.min(3, f.km / 2));
+}
 function nearestOnLine(line, p) {
   let best = null, bestKm = Infinity;
   for (let i = 0; i + 1 < line.length; i += 1) {
@@ -1941,12 +1948,30 @@ export function processIngest(inputState, payload, now = Date.now()) {
       const handover = target.from_location && oblastKey(target.from_location) === oblastKey(marker?.region);
       // «Виліз реактивний на Аеропорт», «Фіксується…» — ціль знову помітили після втрати: вона могла розвернутись будь-куди
       const reacquired = /вилі?з|фіксу[єю]ться|з[ʼ'’]?явив|знову/iu.test(String(payload?.text || ''));
-      if (marker && marker !== byId && !viaReply && !reserved.has(target) && destination && !handover && !reacquired) {
+      // Різкий поворот (90°+) без слів «розвертає/повертає» — це не та ціль (користувач 12.12: «убери різку зміну курсів на 90°»).
+      // Так і тоді, коли ціль вгадали за id (нейронка/вчитель), а не відповіддю в її гілці: обласний пост — інша ціль,
+      // загальний канал (запізнюється) — курс не чіпаємо, ціль летить як летіла.
+      const saysTurn = /розверт|заверт|поверт|розворот|кружля|назад|змінив\s+курс|змінює\s+курс/iu.test(String(payload?.text || ''));
+      // відповідь у гілці цієї ж цілі (id дав учитель, але пост — у її гілці): канал сам веде її — поворот його
+      const inOwnThread = marker && payload?.replyTo != null && [payload.replyTo, ...(Array.isArray(payload.threadIds) ? payload.threadIds : [])]
+        .some((id) => (marker.messages || []).includes(`${payload.channelId ?? ''}:${id}`));
+      // «з ТОТ на X» — ціль переносимо на фронт біля X (нижче), це не поворот
+      const fromTot = FROM_TOT_RE.test(String(target.from_location || ''));
+      if (marker && !viaReply && !inOwnThread && !fromTot && !reserved.has(target) && destination && !handover && !reacquired && !saysTurn) {
         const here = guessAt(marker, at) || marker.position, h = headingFor(marker, at);
         const off = here && Number.isFinite(h) ? angleDiff(h, initialBearing(here, destination)) : 0;
-        if (here && haversineKm(here, destination) > 40 && off > 100) {
+        const far = here && haversineKm(here, destination) > (marker === byId ? 15 : 40);
+        if (far && off >= (marker === byId ? 90 : 100)) {
+          if (marker === byId && !isRegionalSource(payload)) {
+            logs.push(`turn ${Math.round(off)}° to ${target.target_point || ''} — national, ${marker.id} keeps course`);
+            revive(marker, at);
+            marker.lastSeenAt = Math.max(marker.lastSeenAt || 0, at);
+            noteMessage(marker, payload, target);
+            claimed.add(marker.id);
+            continue;
+          }
           logs.push(`turn ${Math.round(off)}° to ${target.target_point || ''} — not ${marker.id}`);
-          marker = null; chained = false; catchUp = null;
+          marker = null; byId = null; chained = false; catchUp = null;
         }
       }
       // «На Білокоровичі» → у відповідь «А цей на Олевськ»: пара ×2 розходиться — «цей/інший/другий» з іншим пунктом
@@ -1998,7 +2023,8 @@ export function processIngest(inputState, payload, now = Date.now()) {
         const launch = shortRange ? frontStart(destination, { frontFirst: isKab }) : null;
         // район чи об'єкт міста («новий шахед на Дніпровський р-н») — ціль уже на підльоті до міста, за кілька км
         const cityPart = /,/.test(String(target.target_point || target.targetPoint || ''));
-        const start = launch || (!shortRange && !cityPart && border) || approachPoint(destination, course, shortRange ? 12 : cityPart ? 6 : APPROACH_KM);
+        const tot = FROM_TOT_RE.test(String(target.from_location || '')) ? totEntry(destination) : null;
+        const start = launch || tot || (!shortRange && !cityPart && border) || approachPoint(destination, course, shortRange ? 12 : cityPart ? 6 : APPROACH_KM);
         const entering = freshEntry(state, payload, target, at);
         if (entering) logs.push(`fresh entry from abroad: ${source}`);
         if (border && !saysNew(payload, target) && !entering) {
@@ -2167,6 +2193,15 @@ export function processIngest(inputState, payload, now = Date.now()) {
         claimed.add(marker.id);
         events.push(event('marker:update', marker));
         continue;
+      }
+      if (destination && FROM_TOT_RE.test(String(target.from_location || ''))) {
+        const entry = totEntry(destination), here = guessAt(marker, at) || marker.position, MID = { lat: 49.0, lon: 31.5 };
+        // ціль ще «на окупованій» (далі від центру, ніж фронт біля X) — переносимо на точку заходу
+        if (entry && here && haversineKm(here, MID) > haversineKm(entry, MID) + 2) {
+          marker.position = { lat: entry.lat, lon: entry.lon }; marker.t0 = at;
+          marker.rejoin = null; marker.holdDest = null; marker.approx = true;
+          logs.push(`from TOT ${marker.id}: entry at front near ${target.target_point || '?'}`);
+        }
       }
       // Ціль уже на мапі: переносимо базу в її розрахункову позицію на момент
       // повідомлення, щоб новий курс починався звідти, а не з давнього фіксу.

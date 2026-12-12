@@ -464,7 +464,9 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
 }
 
 const SIDES = [['північно-східніше', 45], ['північно-західніше', 315], ['південно-східніше', 135], ['південно-західніше', 225],
-  ['північніше', 0], ['південніше', 180], ['західніше', 270], ['східніше', 90]];
+  ['північніше', 0], ['південніше', 180], ['західніше', 270], ['східніше', 90],
+  // «Північ Городні», «на півдні Ріпок» (12.12)
+  ['північ', 0], ['півден', 180], ['півдні', 180], ['захід', 270], ['заході', 270], ['схід', 90], ['сході', 90]];
 /** «північніше Городні» → точка за 10 км на північ від Городні; без такого слова — сама точка. */
 export function sideOf(point, text, name) {
   const t = String(text || '').toLowerCase(), stem = String(name || '').toLowerCase().slice(0, 4);
@@ -472,6 +474,8 @@ export function sideOf(point, text, name) {
   for (const [word, deg] of SIDES) {
     const i = t.indexOf(word);
     if (i < 0 || !t.slice(i + word.length, i + word.length + 4 + stem.length + 2).includes(stem)) continue;
+    // коротке «північ/схід…» — лише просто перед назвою («Північ Городні»), не «Схід на Городню»
+    if (!word.endsWith('ніше') && !t.slice(i + word.length).replace(/^[\p{L}]*\s+/u, '').startsWith(stem)) continue;
     const r = 10 / 6371, b = deg * Math.PI / 180, la = point.lat * Math.PI / 180, lo = point.lon * Math.PI / 180;
     const la2 = Math.asin(Math.sin(la) * Math.cos(r) + Math.cos(la) * Math.sin(r) * Math.cos(b));
     const lo2 = lo + Math.atan2(Math.sin(b) * Math.sin(r) * Math.cos(la), Math.cos(r) - Math.sin(la) * Math.sin(la2));

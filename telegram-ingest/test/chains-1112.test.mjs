@@ -886,3 +886,40 @@ test('кілька точок підряд позаду маркера: зниж
     ai: { targets: [{ type: JT, mode: 'course', count: 1, region: R, target_id: id, target_point: 'Андріївка', destination_coordinates: { lat: 51.40, lon: 31.01 } }] } }, at + 8 * 60_000));
   assert.ok(state.markers[id].speedKmh >= 400, String(state.markers[id].speedKmh));
 });
+
+test('«реактивний на Новоолександрівку з ТОТ»: ціль уже на нашому боці біля фронту, курс на пункт (не з вгаданого місця на ТОТ)', () => {
+  const at = Date.parse('2026-12-12T20:37:00Z'), KH = 'Херсонська область';
+  const dest = { lat: 47.2676, lon: 33.8744 };
+  const row = (extra = {}) => ({ ...course(JT, KH, 'Новоолександрівка', dest.lat, dest.lon, { from_location: 'ТОТ' }), ...extra });
+  // нова ціль
+  let { state } = processIngest(createState(), { channelId: 'kh', id: 1, region: KH, text: 'реактивний на Новоолександрівку з ТОТ', ai: { targets: [row()] } }, at);
+  let m = live(state)[0];
+  assert.ok(haversineKm(m.position, dest) < 45 && m.position.lat > 46.9, JSON.stringify(m.position));
+  // стара ціль, яку вели вглиб ТОТ на пд-зх
+  ({ state } = processIngest(createState(), { channelId: 'eeu', id: 1, region: Z, text: 'на Херсонщину',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Z, location_name: 'p', coordinates: { lat: 46.83, lon: 33.87 }, target_point: 'Скадовськ', destination_coordinates: { lat: 46.11, lon: 32.91 } }] } }, at));
+  const id = live(state)[0].id;
+  ({ state } = processIngest(state, { channelId: 'kh', id: 2, region: KH, text: 'реактивний на Новоолександрівку з ТОТ', ai: { targets: [row({ target_id: id })] } }, at + 60_000));
+  m = state.markers[id];
+  assert.ok(m.position.lat > 46.9, JSON.stringify(m.position));
+  const p = positionAt(m, at + 3 * 60_000);
+  assert.ok(haversineKm(p, dest) < haversineKm(m.position, dest), 'летить до пункту');
+});
+
+test('різкий поворот 90°+ за вгаданим id (не відповідь у гілці, без «розвертає») — не розвертаємо ціль', () => {
+  const R = 'Житомирська область', at = Date.parse('2026-12-12T20:30:00Z');
+  let { state } = processIngest(createState(), { channelId: 'ad', id: 1, region: R, text: 'Народичи/Чоповичи',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: R, location_name: 'Чоповичі', coordinates: { lat: 50.83, lon: 28.95 }, target_point: 'Малин', destination_coordinates: { lat: 50.77, lon: 29.24 } }] } }, at);
+  const id = Object.keys(state.markers)[0];
+  ({ state } = processIngest(state, { channelId: 'ad', id: 2, region: R, text: 'Малин',
+    ai: { targets: [course(JT, R, 'Малин', 50.77, 29.24, { target_id: id })] } }, at + 2 * 60_000));
+  const h0 = state.markers[id].bearing;
+  // «Снова на Чоповичи» окремим постом: ціль летіла на схід, Чоповичі позаду — інша ціль, стару не розвертаємо
+  ({ state } = processIngest(state, { channelId: 'ad', id: 3, region: R, text: 'Снова на Чоповичи',
+    ai: { targets: [course(JT, R, 'Чоповичі', 50.83, 28.95, { target_id: id })] } }, at + 4 * 60_000));
+  assert.ok(Math.abs(((state.markers[id].bearing - h0 + 540) % 360) - 180) < 45, `${h0} → ${state.markers[id].bearing}`);
+  // а «Розвертається на Чоповичі» — сам канал каже про поворот: дозволено
+  ({ state } = processIngest(state, { channelId: 'ad', id: 4, region: R, text: 'Розвертається на Чоповичі',
+    ai: { targets: [course(JT, R, 'Чоповичі', 50.83, 28.95, { target_id: id })] } }, at + 5 * 60_000));
+  assert.ok(Math.abs(((state.markers[id].bearing - h0 + 540) % 360) - 180) > 90, String(state.markers[id].bearing));
+});

@@ -414,3 +414,13 @@ test('Radar_Dnipra «Цей на Запоріжжя», за 3 хв запорі�
     ai: { targets: [{ ...course(JT, Z, 'Запоріжжя, Хортицький', 47.83, 35.05), status: 'новий' }] } }, T + 4 * 60_000));
   assert.equal(live(state).length, 1);
 });
+
+test('гілка «На Краснопілля», за 20 с окремий пост «Краснопілля/Шевчік/Тополя/ЮМЗ» — та сама ціль, хоч вона ще не долетіла', () => {
+  let { state } = processIngest(createState(), { channelId: 'Radar_Dnipra', id: 1, region: D, text: 'Реактивний повз Кринички',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: D, location_name: 'Кринички', coordinates: { lat: 48.38, lon: 34.46 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 2, replyTo: 1, region: D, text: 'На Краснопілля',
+    ai: { targets: [course(JT, D, 'Дніпро, Краснопілля', 48.418, 34.875)] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 3, region: D, text: 'Реактивний Краснопілля/Шевчік/Тополя/ЮМЗ🔴',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: D, location_name: 'Краснопілля', coordinates: { lat: 48.418, lon: 34.875 } }] } }, T + 80_000));
+  assert.equal(live(state).length, 1);
+});

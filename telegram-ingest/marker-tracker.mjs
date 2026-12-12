@@ -520,7 +520,10 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
     if (!kindFits(m.kind, kind) || typeClash(m, target) || m.estimated || claimed.has(m.id)) continue;
     // Канал веде цю ціль гілкою відповідей, а тут окремий пост з типом цілі — інша ціль.
     // Окремий пост із точним місцем за 15 км від цілі гілки — це вона ж (канал просто не відповів у гілку).
-    if (topLevelTyped && threadLed(m, channel, at) && (errKm || Math.min(haversineKm(guessAt(m, at) || m.position, position), haversineKm(m.position, position)) > 15)) continue;
+    // …або саме в пункті, куди гілка її щойно вела («На Краснопілля» → окремий пост «Краснопілля/Шевчік/Тополя/ЮМЗ»)
+    const atThreadDest = !errKm && threadLed(m, channel, at) && m.destination && at - (m.courseAt || 0) <= 5 * 60_000
+      && haversineKm(normalizePosition(m.destination) || m.destination, position) <= 5;
+    if (topLevelTyped && threadLed(m, channel, at) && !atThreadDest && (errKm || Math.min(haversineKm(guessAt(m, at) || m.position, position), haversineKm(m.position, position)) > 15)) continue;
     // Відповідь на ІНШИЙ пост цього ж каналу (інша гілка): ціль, якої той пост не стосується і чия позиція лише
     // оцінка (старт від кордону), або батьківський пост уже веде іншу ціль — це не вона.
     if (payload?.replyTo != null && (m.messages || []).some((r) => r.startsWith(`${channel}:`))) {
@@ -551,11 +554,12 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
     if (real) km = Math.min(km, haversineKm(real, position));
     if (m.approx && m.destination) km = Math.min(km, segmentKm(position, m.position, normalizePosition(m.destination) || m.position));
     // Точна позиція щойно (текст): далі, ніж ціль могла пролетіти за цей час, — це інша ціль.
-    if (!m.approx && !errKm) {
+    if (!m.approx && !errKm && !atThreadDest) {
       const dtH = Math.max(0, at - (m.lastSeenAt || m.t0 || at)) / 3_600_000;
       const reach = Math.max(25, profileFor(m)[1] * 1.6 * dtH);
       if (km > reach) continue;
     }
+    if (atThreadDest && bestKm > 1) { best = m; bestKm = 1; continue; }
     if (km <= radius && km < bestKm) { best = m; bestKm = km; continue; }
     // Фікс попереду по курсі цілі, куди вона встигла б долетіти («від Покровського на Запорізьку обл» → «Комишуваха»): та сама ціль.
     if (!errKm && m.position && (m.destination || Number.isFinite(m.bearing)) && m.region !== undefined) {

@@ -944,7 +944,7 @@ function paintTargets(){
     const meta=tip.querySelector('.tt-meta');
     const speed=selectedTarget.real&&!selectedTarget.still&&selectedTarget.sp>=1?Math.round(selectedTarget.marker?.cruiseKmh||selectedTarget.sp)+' км/год':'швидкість невідома';
     const hd=selectedTarget.real&&selectedTarget.vh!=null?selectedTarget.vh:selectedTarget.hd;
-    const course=selectedTarget.real&&!selectedTarget.still&&Number.isFinite(hd)?'курс '+Math.round(hd)+'° ('+['пн','пн-сх','сх','пд-сх','пд','пд-зх','зх','пн-зх'][Math.round(((hd%360)+360)%360/45)%8]+')'+(selectedTarget.marker?.fpvInward&&!selectedTarget.dest?' від ЛБЗ':''):'курс невідомий';
+    const course=selectedTarget.marker?.loiter&&!selectedTarget.lost?'кружляє':selectedTarget.real&&!selectedTarget.still&&Number.isFinite(hd)?'курс '+Math.round(hd)+'° ('+['пн','пн-сх','сх','пд-сх','пд','пд-зх','зх','пн-зх'][Math.round(((hd%360)+360)%360/45)%8]+')'+(selectedTarget.marker?.fpvInward&&!selectedTarget.dest?' від ЛБЗ':''):'курс невідомий';
     const parts=[speed,course];
     if(selectedTarget.approx)parts.push('позиція орієнтовна');
     if(selectedTarget.count>1)parts.push(selectedTarget.count+' цілей');
@@ -1034,11 +1034,14 @@ function loop(now){
       ({pt,course}=axisAt(travelled));
       // справжня ціль уже «стала» (переліт за точкою вичерпано): маркер долітає до неї й стоїть — без нишпорення вбік
       // і без розвороту назад (раніше маркер повз далі на 30% швидкості, а за 40 км розвертався до точки)
-      const parked=travelled>0&&haversineKm(pt,axisAt(travelled+0.5).pt)<0.05;
-      const flying=travelled>0&&!parked;
+      // кружляє (кругова стрілка на карті, «кружляє над Запоріжжям»): коло ~4 км навколо точки, доки не прийде новий курс
+      const loiter=Boolean(tg.marker&&tg.marker.loiter&&!tg.lost);
+      if(loiter){const R=4,ang=(serverNow()/3600000*Math.max(150,tg.sp||300)/R*180/Math.PI)%360;pt=destPoint(anchor,ang,R);course=(ang+90)%360;}
+      const parked=!loiter&&travelled>0&&haversineKm(pt,axisAt(travelled+0.5).pt)<0.05;
+      const flying=loiter||(travelled>0&&!parked);
       const sNow=serverNow();
       const axisPt=pt;
-      if(flying)pt=destPoint(axisPt,course+90,weaveKm(tg,sNow));
+      if(flying&&!loiter)pt=destPoint(axisPt,course+90,weaveKm(tg,sNow));
       const cur={lat:tg.la,lon:tg.lo};
       const gap=tg.vh==null?Infinity:haversineKm(cur,pt);
       const feel=flightFeel(tg);

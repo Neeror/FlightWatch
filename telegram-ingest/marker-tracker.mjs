@@ -288,7 +288,9 @@ function noteMessage(marker, payload, target = null) {
   // Назви, що канал писав про ціль, навіть не знайдені на мапі («Богатирівка»): щоб «Богатирівка зник» знайшов саме її.
   const said = [target?.mentioned, target?.location_name, target?.target_point, ...(target?.said_names || [])].filter(Boolean).map(String);
   if (said.length) marker.mentions = [...new Set([...(marker.mentions || []), ...said])].slice(-12);
-  if (payload?.text && target) {
+  // «кружляє» у статусі рядка (і кругова стрілка іконки на карті → статус «кружляє») — кружляє на місці
+  if (target && LOITER_RE.test(String(target.status || ''))) marker.loiter = true;
+  else if (payload?.text && target) {
     if (rowSays(payload, target, LOITER_RE)) marker.loiter = true;
     else if (target.target_point || target.targetPoint) marker.loiter = false;
   }
@@ -2076,7 +2078,9 @@ export function processIngest(inputState, payload, now = Date.now()) {
         : marker.position && destination && haversineKm(marker.position, destination) >= 3 ? initialBearing(marker.position, destination) : marker.bearing;
       const wantedSpeed = Number(explicitSpeed);
       marker.speedKmh = clampSpeed(marker, Number.isFinite(wantedSpeed) && wantedSpeed > 0 ? wantedSpeed : marker.cruiseKmh || marker.speedKmh || defaultSpeed(marker));
-      if (catchUp && !(Number.isFinite(wantedSpeed) && wantedSpeed > 0)) marker.speedKmh = catchUp;
+      // Ланцюжок (користувач 12.12): «далі на Y» — місце, де маркер зараз, і є X; звідти звичайною крейсерською на Y,
+      // без підганяння швидкості під справжню відстань X→Y
+      if (catchUp && !(Number.isFinite(wantedSpeed) && wantedSpeed > 0)) marker.speedKmh = Math.round(marker.cruiseKmh || marker.speedKmh || defaultSpeed(marker));
       if (destination) addChainLink(marker, target.target_point || target.targetPoint || null, destination, at, payload);
       marker.lastSeenAt = Math.max(marker.lastSeenAt || 0, at);
       marker.updatedAt = now;

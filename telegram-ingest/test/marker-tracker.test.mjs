@@ -302,12 +302,14 @@ test('серія «курсом на X» → «курсом на Y» одног�
   assert.equal(Object.keys(alive(result.state)).length, 1);
   const m = result.state.markers[id];
   assert.equal(m.destination.label, 'Шпанів');
-  // ланцюжок (користувач 11.12): маркер не стрибає в попередній пункт, а з поточного місця повертає на новий
-  // і підганяє швидкість, щоб прилетіти туди разом зі справжньою ціллю (вона зараз у Великому Житині)
+  // ланцюжок (користувач 12.12): місце, де маркер зараз, і є попередній пункт — звідти без стрибка повертає на новий
+  // звичайною крейсерською (без підганяння швидкості) і долітає до нього
   assert.deepEqual(m.chain.map((c) => c.name), ['Забороль', 'Великий Житин', 'Шпанів']);
   assert.ok(m.cruiseKmh >= 110 && m.cruiseKmh <= 200, 'крейсерська з ланок');
-  const arrive = (haversineKm({ lat: 50.68, lon: 26.28 }, { lat: 50.65, lon: 26.33 }) / m.cruiseKmh) * 3_600_000;
-  assert.ok(haversineKm(positionAt(m, T + 8 * 60_000 + arrive), { lat: 50.65, lon: 26.33 }) < 3, 'прибуває разом зі справжньою');
+  assert.equal(m.speedKmh, Math.round(m.cruiseKmh), 'летить крейсерською');
+  const here = positionAt(m, T + 8 * 60_000);
+  const arrive = (haversineKm(here, { lat: 50.65, lon: 26.33 }) / m.speedKmh) * 3_600_000;
+  assert.ok(haversineKm(positionAt(m, T + 8 * 60_000 + arrive), { lat: 50.65, lon: 26.33 }) < 3, 'долітає до нового пункту');
 });
 
 test('два рядки одного поста з близькими курсами — дві цілі; інший канал — не ланцюг', () => {

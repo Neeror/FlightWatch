@@ -684,3 +684,13 @@ test('FPV над Балабиним без курсу летить від ЛБЗ
   const { resolveTargets } = await import('../resolve-targets.mjs');
   assert.ok(resolveTargets);
 });
+
+test('кругова стрілка на карті («кружляє») — ціль кружляє на місці', async () => {
+  const { expandMapRow } = await import('../ai-processor.mjs');
+  const row = expandMapRow(['JT', 0.5, 0.5, null, null, null, 1, 'кружляє', null], 0);
+  assert.equal(row.status, 'кружляє');
+  const at = Date.parse('2026-12-12T17:40:00Z');
+  const r = processIngest(createState(), { channelId: 'sa', chatRef: 'StrategicaviationT', id: 9, text: 'Приблизна ситуація',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'over', count: 1, status: 'кружляє', coordinates: { lat: 47.84, lon: 35.14 }, position_source: 'map' }] } }, at);
+  assert.equal(Object.values(r.state.markers)[0].loiter, true);
+});

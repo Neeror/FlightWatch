@@ -69,14 +69,15 @@ const fmt = (ms) => new Date(ms).toISOString().slice(11, 19);
 const cmd = process.argv[2];
 
 if (cmd === 'new') {
-  const since = process.argv.includes('--all') ? 0 : Number(fs.existsSync(cursorFile) ? fs.readFileSync(cursorFile, 'utf8') : 0);
+  const saved = Number(fs.existsSync(cursorFile) ? fs.readFileSync(cursorFile, 'utf8') : 0);
+  const since = process.argv.includes('--all') ? 0 : Number.isFinite(saved) ? saved : Date.now() - 20 * 60_000;
   const all = [...readMessages().values()].filter((p) => Date.parse(p.ts || 0) > since).sort((a, b) => (a.date - b.date));
   for (const p of all) {
     const media = (p.media || []).length ? ` [📷${p.media.length}]` : '';
     const parent = p.parentText ? `  ↩«${String(p.parentText).replace(/\s+/g, ' ').slice(0, 70)}»` : (p.replyTo ? `  ↩${p.replyTo}` : '');
     console.log(`${fmt(p.date * 1000)} ${p.chatRef}/${p.id} {${p.region || 'УКРАЇНА'}}${media}${parent}\n    ${String(p.text || '').replace(/\s+/g, ' ').slice(0, 400)}`);
   }
-  const last = Math.max(since, ...all.map((p) => Date.parse(p.ts || 0) || 0));
+  const last = Math.max(since, ...all.map((p) => Date.parse(p.ts || 0) || 0).filter(Number.isFinite));
   fs.writeFileSync(cursorFile, String(last));
   console.log(`— ${all.length} повідомлень`);
 } else if (cmd === 'post') {

@@ -476,3 +476,15 @@ test('«Залишився 1 від МК на ТОТ» — решта цілей
     ai: { targets: [{ ...over('Малокатеринівка', 47.653, 35.258), course: 180 }] } }, T + 60_000));
   assert.equal(live(state).length, 1);
 });
+
+test('Kropuvainfo: «Реактивний залітає через Завадівку» → «Нове» — та сама ціль у смт Нове (Кропивницький), не нова', async () => {
+  const { findLandmark } = await import('../city-landmarks.mjs');
+  const nove = findLandmark('Нове', 'Кіровоградська область');
+  assert.ok(nove && Math.abs(nove.coordinates.lat - 48.53) < 0.02);
+  const K = 'Кіровоградська область';
+  let { state } = processIngest(createState(), { channelId: 'Kropuvainfo', id: 1, region: K, text: 'Реактивний залітає через Завадівку',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: K, location_name: 'Завадівка', coordinates: { lat: 48.4713, lon: 32.3055 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Kropuvainfo', id: 2, replyTo: 1, region: K, text: 'Нове',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: K, location_name: 'Нове', coordinates: nove.coordinates }] } }, T + 60_000));
+  assert.equal(live(state).length, 1);
+});

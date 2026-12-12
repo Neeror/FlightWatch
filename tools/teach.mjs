@@ -97,7 +97,10 @@ if (cmd === 'new') {
     const files = (p.media || []).filter((m) => m?.path).map((m) => path.resolve(root, 'telegram-ingest', m.path));
     Object.defineProperty(analysis, 'imageFiles', { value: files, enumerable: false });
     // свіжий час: щоб ціль була жива на мапі, навіть якщо розбір трохи запізнився
-    const payload = { ...p, date: shifting ? (Number(p.date) || 0) + shift : Math.max(Number(p.date) || 0, Math.floor(Date.now() / 1000) - 60), media: [] };
+    // свій справжній час, якщо повідомленню ≤15 хв: запізніла карта (знімок 7 хв тому) з часом «зараз» не зійдеться з цілями,
+    // які текстові канали вже повели далі, — і стане дублями. Старіші — як раніше, «щойно» (інакше одразу зникнуть).
+    const nowSec = Math.floor(Date.now() / 1000), own = Number(p.date) || 0;
+    const payload = { ...p, date: shifting ? own + shift : (nowSec - own <= 15 * 60 ? own : nowSec - 60), media: [] };
     const ctx = await context(String(p.channelId));
     const resolved = await resolveTargets(analysis, payload, ctx, {
       resolveName,

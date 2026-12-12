@@ -317,7 +317,8 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
     let dest = null;
     if (destName) {
       dest = await resolveName(destName, { ...target, region }, anchor, { asDestination: true, trusted });
-      if (dest?.ok && dest.method === 'oblast' && !mapPos && !previous) {
+      // ціль уже над конкретним пунктом («Затишок по кордону далі у Вінницьку») — курс від нього на саму область, без середини між центрами
+      if (dest?.ok && dest.method === 'oblast' && !mapPos && !previous && !(mode !== 'course' && target.location_name)) {
         // «Пішов на Харківщину» з Дніпропетровщини: ціль ще у своїй області й летить до межі.
         // Точка призначення — посередині між центрами областей, захід — з боку своєї області.
         const homeName = canonicalRegion(payload?.region) || (region !== dest.matchedName ? region : null);

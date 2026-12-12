@@ -499,3 +499,117 @@ test('Kropuvainfo: карта з підписом «Приблизна ситу�
     ai: { targets: [{ type: G5, mode: 'over', count: 1, region: K, coordinates: { lat: 48.14, lon: 30.27 }, position_source: 'map', position_error_km: 8 }] } }, T + 240_000));
   assert.equal(live(state).length, 1);
 });
+
+test('орієнтовна ціль (старт — здогад) з першим справжнім місцем стає туди, а не летить зі здогаду повз пункт («курсом на Теплик»)', () => {
+  const J = 'Реактивний БпЛА', V = 'Вінницька область';
+  let { state } = processIngest(createState(), { channelId: 'kudy', id: 1, text: 'Вінниччина: реактивний курсом на Теплик',
+    ai: { targets: [{ type: J, mode: 'course', count: 1, region: V, target_point: 'Теплик', destination_coordinates: { lat: 48.6636, lon: 29.7469 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'cherkasy', id: 2, region: 'Черкаська область', text: 'Реактивний Затишок далі у Вінницьку',
+    ai: { targets: [{ type: J, mode: 'over', count: 1, region: 'Черкаська область', location_name: 'Затишок', coordinates: { lat: 48.4921, lon: 30.0096 } }] } }, T + 180_000));
+  const m = live(state)[0];
+  assert.ok(haversineKm(m.position, { lat: 48.4921, lon: 30.0096 }) < 2, JSON.stringify(m.position));
+});
+
+test('«→Вінниця/р-н» — місто Вінниця, а не напрямок на область (раніше рядок відкидався як «закордон»)', async () => {
+  const { directionPoint } = await import('../directions.mjs');
+  assert.equal(directionPoint('Вінниця'), null);
+  assert.ok(directionPoint('Вінниччина'));
+});
+
+test('рядок зведення «Дніпропетровщина: →Кринички» не чіпляється до БпЛА, якого щойно вів запорізький канал («над Кушугумом»)', () => {
+  let { state } = processIngest(createState(), { channelId: 'eyes', id: 1, region: Z, text: 'БПЛА над Кушугумом.',
+    ai: { targets: [{ type: 'Ударний БпЛА', mode: 'over', count: 1, region: Z, location_name: 'Кушугум', coordinates: { lat: 47.72, lon: 35.21 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy', id: 2, text: 'Дніпропетровщина: Реактивний БпЛА курсом на Кринички',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'course', count: 1, region: 'Дніпропетровська область', target_point: 'Кринички', destination_coordinates: { lat: 48.38, lon: 34.46 } }] } }, T + 180_000));
+  const m = live(state).find((x) => (x.messages || []).includes('eyes:1'));
+  assert.ok(!m.destination, JSON.stringify(m.destination));
+});
+
+test('карта, що прийшла пізніше за новіші текстові фікси, не створює дубль, а модель (Герань-5К5) з неї береться', () => {
+  const J = 'Реактивний БпЛА';
+  const fix = (id, lat, lon, replyTo) => ({ channelId: 'eyes', id, replyTo, region: Z, text: 'x',
+    ai: { targets: [{ type: J, mode: 'over', count: 1, region: Z, location_name: 'p' + id, coordinates: { lat, lon } }] } });
+  let { state } = processIngest(createState(), fix(1, 47.60, 35.45), T);
+  ({ state } = processIngest(state, fix(2, 47.70, 35.43, 1), T + 3 * 60_000));
+  ({ state } = processIngest(state, fix(3, 47.81, 35.36, 2), T + 4 * 60_000));
+  ({ state } = processIngest(state, fix(4, 47.87, 35.22, 3), T + 6 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'strat', id: 9, region: null, text: 'Приблизна ситуація',
+    ai: { targets: [{ type: 'Реактивний БпЛА «Герань-5К5»', mode: 'over', count: 1, coordinates: { lat: 47.64, lon: 35.44 }, position_source: 'map', position_error_km: 15, map_snapshot: true }] } }, T + 2 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.match(live(state)[0].type, /5К5/);
+});
+
+test('«Реактивний на Сеньківку» (пункт на самому кордоні): старт від кордону по той бік не видаляє ціль як «вилетіла за ДКУ»', () => {
+  const C = 'Чернігівська область';
+  let { state } = processIngest(createState(), { channelId: 'radarch', id: 1, region: C, text: 'Реактивний на Сеньківку.',
+    ai: { targets: [{ type: 'Реактивний БпЛА', mode: 'course', count: 1, region: C, target_point: 'Сеньківка', destination_coordinates: { lat: 52.0874, lon: 31.7759 } }] } }, T);
+  ({ state } = processAlarm(state, T + 60_000));
+  assert.equal(live(state).length, 1);
+});
+
+test('та сама пара (2х) від двох загальних каналів з різними пунктами за 33 км — одна ціль, не дві', () => {
+  const H = 'Херсонська область', M = 'Миколаївська область', J = 'Реактивний БпЛА';
+  let { state } = processIngest(createState(), { channelId: 'povitr', id: 1, text: '✈️Херсонщина: →В.Олександрівка/Миколаївщина (2х).',
+    ai: { targets: [{ type: J, mode: 'course', count: 2, region: H, target_point: 'Велика Олександрівка', destination_coordinates: { lat: 47.31, lon: 33.30 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy', id: 2, text: 'Миколаївщина: 2х Реактивні БпЛА курсом на Березнегувате з Херсонщини',
+    ai: { targets: [{ type: J, mode: 'course', count: 2, region: M, target_point: 'Березнегувате', destination_coordinates: { lat: 47.31, lon: 32.85 } }] } }, T + 60_000));
+  assert.equal(live(state).length, 1);
+});
+
+test('«2х реактивні тримають курс на Замглай» у гілці однієї з двох цілей каналу — друга вливається в групу (2 цілі, а не 3)', () => {
+  const C = 'Чернігівська область', J = 'Реактивний БпЛА';
+  const at = (id, lat, lon, replyTo) => ({ channelId: 'rc', id, replyTo, region: C, text: 'x',
+    ai: { targets: [{ type: J, mode: 'over', count: 1, region: C, location_name: 'p' + id, coordinates: { lat, lon } }] } });
+  let { state } = processIngest(createState(), at(1, 51.80, 31.20), T);
+  ({ state } = processIngest(state, at(2, 51.60, 31.00), T + 30_000));
+  ({ state } = processIngest(state, { channelId: 'rc', id: 3, replyTo: 2, region: C, text: '2х реактивні тримають курс на Замглай.',
+    ai: { targets: [{ type: J, mode: 'course', count: 2, region: C, target_point: 'Замглай', destination_coordinates: { lat: 51.80, lon: 31.05 } }] } }, T + 3 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].count, 2);
+});
+
+test('група «2х тримають курс на Замглай» → відповіді «Далі на Замглай» і «Далі на Пакуль»: дві окремі цілі, кожна своєю гілкою', () => {
+  const C = 'Чернігівська область', J = 'Реактивний БпЛА';
+  const crs = (id, replyTo, name, lat, lon, count = 1, text = 'Далі на ' + name) => ({ channelId: 'rc', id, replyTo, region: C, text,
+    parentText: replyTo === 1 ? '2х реактивні тримають курс на Замглай.' : '',
+    ai: { targets: [{ type: J, mode: 'course', count, region: C, target_point: name, destination_coordinates: { lat, lon } }] } });
+  let { state } = processIngest(createState(), crs(1, null, 'Замглай', 51.80, 31.05, 2, '2х реактивні тримають курс на Замглай.'), T);
+  ({ state } = processIngest(state, crs(2, 1, 'Замглай', 51.80, 31.05), T + 60_000));
+  ({ state } = processIngest(state, crs(3, 1, 'Пакуль', 51.30, 30.80), T + 61_000));
+  assert.equal(live(state).length, 2);
+  ({ state } = processIngest(state, crs(4, 3, 'Василева Гута', 51.35, 30.70), T + 120_000));
+  assert.equal(live(state).length, 2);
+  assert.ok(live(state).some((m) => m.targetPoint === 'Василева Гута') && live(state).some((m) => m.targetPoint === 'Замглай'));
+});
+
+test('«Новий Буг» у гілці Кропивницького неба — місце, а не «нова ціль»: та сама ціль, без дубля', () => {
+  const K = 'Кіровоградська область', G5 = 'Реактивний БпЛА «Герань-5»';
+  let { state } = processIngest(createState(), { channelId: 'Kropuvainfo', id: 1, region: K, text: 'З Миколаївщини в бік області реактивний на Устинівку ⚠️ [Герань-5]',
+    ai: { targets: [{ type: G5, mode: 'course', count: 1, region: K, target_point: 'Устинівка', destination_coordinates: { lat: 48.13, lon: 32.66 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Kropuvainfo', id: 2, replyTo: 1, region: K, text: 'Новий Буг',
+    ai: { targets: [{ type: G5, mode: 'over', count: 1, region: 'Миколаївська область', location_name: 'Новий Буг', coordinates: { lat: 47.68, lon: 32.51 } }] } }, T + 120_000));
+  assert.equal(live(state).length, 1);
+});
+
+test('«Залишив межі Херсонщини. Чисто в області» не знімає ціль, яку загальний канал уже веде над Миколаївщиною', () => {
+  const H = 'Херсонська область', M = 'Миколаївська область', J = 'Реактивний БпЛА';
+  let { state } = processIngest(createState(), { channelId: 'kh', id: 1, region: H, text: 'реактивний шахед повз Трифонівку на Давидів Брід',
+    ai: { targets: [{ type: J, mode: 'over', count: 1, region: H, location_name: 'Трифонівка', coordinates: { lat: 47.26, lon: 33.52 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'nat', id: 5, text: '✈️Миколаївщина: →Баштанка/р-н.',
+    ai: { targets: [{ type: J, mode: 'course', count: 1, region: M, target_point: 'Баштанка', destination_coordinates: { lat: 47.41, lon: 32.44 } }] } }, T + 4 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'kh', id: 2, replyTo: 1, region: H, text: 'Залишив межі Херсонщини Локаційно чисто в області.',
+    ai: { targets: [{ type: J, mode: 'clear', count: 1, region: H, status: 'залишив межі, чисто' }] } }, T + 6 * 60_000));
+  assert.equal(live(state).length, 1);
+});
+
+test('«Київщина: →ЧЗВ/Житомирщина», потім житомирський «1 на Народичі, за ним ще 2» — це та сама ціль, а не нова група від кордону', () => {
+  const C = 'Чернігівська область', J = 'Реактивний БпЛА';
+  let { state } = processIngest(createState(), { channelId: 'cn', id: 1, region: C, text: '1 біля Славутича на Водосховище',
+    ai: { targets: [{ type: J, mode: 'over', count: 1, region: C, location_name: 'Славутич', coordinates: { lat: 51.52, lon: 30.75 } }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'nat', id: 2, text: '✈️Київщина: →ЧЗВ/Житомирщина.',
+    ai: { targets: [{ type: J, mode: 'course', count: 1, region: 'Київська область', target_point: 'Чорнобиль', destination_coordinates: { lat: 51.27, lon: 30.22 }, route: ['Житомирська область'] }] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'zh', id: 3, region: 'Житомирська область', text: '1×РБпЛА курсом на Народичі/Малин, за ним змейкою ще 2',
+    ai: { targets: [{ type: J, mode: 'course', count: 3, region: 'Житомирська область', target_point: 'Народичі', destination_coordinates: { lat: 51.20, lon: 29.08 } }] } }, T + 8 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].count, 3);
+});

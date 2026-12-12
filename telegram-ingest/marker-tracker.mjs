@@ -280,6 +280,11 @@ function event(type, marker) { return { type, marker: structuredClone(marker) };
 
 /** Повідомлення, з яких зібрана ціль: щоб відповідь «Впав💥» знайшла саме її. */
 function noteMessage(marker, payload, target = null) {
+  // область останнього рядка про ціль («Миколаївщина: →Баштанка» від загального каналу) — навіть коли місце веде обласний
+  if (target?.region) marker.rowRegion = { region: String(target.region), at: messageTime(payload, Date.now()) };
+  // «→ЧЗВ/Житомирщина»: область, куди ціль піде після пункту (точкою на мапі не стає — пам'ятаємо назвою)
+  const nextObl = (Array.isArray(target?.route) ? target.route : []).filter((r) => /област|щин|ччин/i.test(String(r || '')));
+  if (nextObl.length) marker.nextOblasts = [...new Set([...(marker.nextOblasts || []), ...nextObl.map(String)])].slice(-4);
   // Назви, що канал писав про ціль, навіть не знайдені на мапі («Богатирівка»): щоб «Богатирівка зник» знайшов саме її.
   const said = [target?.mentioned, target?.location_name, target?.target_point, ...(target?.said_names || [])].filter(Boolean).map(String);
   if (said.length) marker.mentions = [...new Set([...(marker.mentions || []), ...said])].slice(-12);
@@ -339,7 +344,8 @@ function markSource(marker, payload, at) {
 export function parentIsSummary(payload) { return summaryText(payload?.parentText); }
 function summaryText(raw) {
   const text = String(raw || '').toLowerCase()
-    .replace(/\d+\s?[хx](?=[\s.,]|$)\s*/gu, '#')                       // «2х реактивні» → одна ціль
+    // «2х реактивні тримають курс» → одна група (тип одразу після «2х» — та сама згадка, не друга ціль)
+    .replace(/\d+\s?[хx](?=[\s.,]|$)\s*(?:(?:реактивн|ударн|розвідувальн)\S*(?:\s+бпла)?|шахед\S*|бпла|мопед\S*|молні\S*)?/gu, '#')
     .replace(/(реактивн\S*|ударн\S*|розвідувальн\S*)\s+бпла/gu, '$1');     // «Реактивний БпЛА» → одна ціль
   return (text.match(/#|реактив|шахед|бпла|мопед|молні|fpv|фпв/gu) || []).length >= 2;
 }
@@ -357,11 +363,13 @@ const TYPE_WORD_RE = /шахед|мопед|бпла|дрон|реактив|р�
  * «Новий» стосується саме цього рядка? Загальний пост на кілька областей: «Житомирщина: РБпЛА північніше Овруча.
  * Новий з Брянщини на Чернігівщину» — «новий» лише про чернігівську ціль, овруцька — та сама, що вже летить.
  */
+// «Новий Буг», «Нова Одеса», «Нове Запоріжжя» — назва місця, а не «нова ціль»: прибираємо перед перевіркою
+const placeless = (text) => String(text || '').replace(/(^|[^\p{L}])Нов(?:ий|а|е|і|о|у|ого|ої|ій)\s+(?!Реактив|Шахед|Ударн|Бп|БП|Молні|Герань|Дрон|Ракет)[А-ЯІЇЄҐ][\p{L}\-']*/gu, '$1МІСЦЕ');
 function saysNew(payload, target) { return rowSays(payload, target, NEW_TARGET_RE); }
 // «кружляє біля Х», «баражує» — ціль тримається району, а не летить далі прямим курсом
 const LOITER_RE = /кружля|кружить|баражу|барражу|нарізає кола|робить кола/iu;
 function rowSays(payload, target, re) {
-  const text = String(payload?.text || '');
+  const text = placeless(payload?.text);
   if (!re.test(text)) return false;
   const parts = text.split(/\n|\s[-–—◦▪•]\s|[◦▪•]|(?<=[.!?])\s+|(?=[✈🛵]?\s*\*{0,2}[А-ЯІЇЄҐ][а-яіїєґ']+(?:щина|ччина|нь|ля|область)\*{0,2}\s*:)/u).map((p) => p.trim()).filter(Boolean);
   if (parts.length < 2 || !target) return true;
@@ -372,7 +380,7 @@ function rowSays(payload, target, re) {
   return mine.length ? mine.some((p) => re.test(p)) : true;
 }
 function rowSaysNew(payload, index = 0) {
-  const text = String(payload?.text || '').trim();
+  const text = placeless(payload?.text).trim();
   if (index === 0 && CONTINUE_RE.test(text)) return NEW_TARGET_RE.test(text.split(/(?<=[.!?])\s+|\n/u)[0]);
   return NEW_TARGET_RE.test(text);
 }
@@ -813,6 +821,13 @@ function crossChannelCourse(state, payload, target, destination, at, claimed) {
     const sameKind = kindFits(m.kind, kind) || (m.kind === 'jet' && kind === 'uav') || (m.kind === 'uav' && kind === 'jet');
     if (claimed.has(m.id) || !sameKind || String(m.channelId ?? '') === channel) continue;
     if (at - m.lastSeenAt > 12 * 60_000 || at < m.lastSeenAt - 60_000) continue;
+    // рядок зведення «Дніпропетровщина: →Кринички/Кам'янське» — про ціль, що вже В тій області; ціль, яку щойно вів обласний канал
+    // ІНШОЇ області («БпЛА над Кушугумом», Запоріжжя), — не вона, хіба що її власний пункт поруч із названим
+    // (ціль лише з карти, що летить носом через межу, — може бути вона: карта місця не каже точно)
+    if (!isRegionalSource(payload) && target.region && regionalFresh(m, at) && m.regionalRegion
+      && m.textAt && at - m.textAt < TRACKER_CONFIG.regionalLeadMs
+      && oblastKey(m.regionalRegion) !== oblastKey(target.region)
+      && !(m.destination && haversineKm(normalizePosition(m.destination) || m.destination, destination) <= 40)) continue;
     const here = guessAt(m, at) || m.position;
     const approach = Number(target.course_deg ?? target.courseDeg);
     if (Number.isFinite(approach) && here) {
@@ -858,6 +873,11 @@ function crossChannelCourse(state, payload, target, destination, at, claimed) {
         && angleDiff(initialBearing(here, dest), initialBearing(dest, destination)) <= 60;
       if (ahead) km = 29.8;
     }
+    // та сама група (≥2, однакова кількість) від іншого загального каналу щойно: «→В.Олександрівка/Миколаївщина (2х)» і
+    // «2х на Березнегувате з Херсонщини» (33 км далі по ходу) — одна пара, канали лише назвали різні пункти
+    const group = parseCount(target.count);
+    if (km > 30 && group >= 2 && group === (m.count || 1) && !isRegionalSource(payload) && at - (m.createdAt || at) <= 6 * 60_000
+      && Math.min(m.destination ? haversineKm(m.destination, destination) : Infinity, here ? haversineKm(here, destination) : Infinity) <= 60) km = 29.7;
     if (km <= 30 && km < bestKm) { best = m; bestKm = km; }
   }
   return best;
@@ -1014,7 +1034,9 @@ function speedFrom(previous, position, publishedAt, marker, errKm = 0) {
 
 function applyFix(marker, position, publishedAt, source, explicitSpeed, explicitBearing, errKm = 0) {
   // де маркер зараз на мапі — від нього й поведемо, без стрибка (користувач 11.12: «не телепортуй цілі»)
-  const shown = marker.position && marker.t0 && !marker.estimated && publishedAt > marker.t0 ? positionAt(marker, publishedAt) : null;
+  // орієнтовна ціль (старт — здогад від кордону чи центру області) — її місце вигадане: перший справжній фікс ставить її туди, де вона є,
+  // інакше маркер ще хвилини летить зі здогаду й проскакує пункт («курсом на Теплик», а він уже за Тепликом)
+  const shown = marker.position && marker.t0 && !marker.estimated && !marker.approx && publishedAt > marker.t0 ? positionAt(marker, publishedAt) : null;
   // Орієнтовна позиція не годиться для виміру швидкості — перший справжній фікс стає базою.
   // орієнтовний старт (від кордону) — для швидкості не годиться, але показує, звідки ціль ішла
   const approxStart = marker.approx && marker.position ? { ...marker.position } : null;
@@ -1046,7 +1068,9 @@ function applyFix(marker, position, publishedAt, source, explicitSpeed, explicit
   // «Повз Біленьке вздовж перетину на північ», а пункт (Дніпрорудне) — на південь: явний курс від пункту скасовує його
   const turnedAway = dest && Number.isFinite(Number(explicitBearing)) && haversineKm(position, dest) > 5
     && angleDiff((Number(explicitBearing) + 360) % 360, initialBearing(position, dest)) > 100;
-  if (dest && (turnedAway || (from && !errKm && (beyond || (previous && haversineKm(position, dest) > haversineKm(previous, dest) + 5))))) {
+  // ціль уже була біля пункту (≤4 км: «Тепличне» поруч з Аеропортом) і тепер від нього віддаляється («Ліве», «Зелений Яр») — пункт пройдено
+  const reached = previous && haversineKm(previous, dest || previous) <= 4 && haversineKm(position, dest || position) > haversineKm(previous, dest || previous) + 1.5;
+  if (dest && (turnedAway || (from && !errKm && (beyond || reached || (previous && haversineKm(position, dest) > haversineKm(previous, dest) + 5))))) {
     const next = (marker.waypoints || []).find((w) => !from || haversineKm(position, w) < haversineKm(from, w));
     marker.waypoints = next ? (marker.waypoints || []).slice(marker.waypoints.indexOf(next) + 1) : [];
     marker.destination = next || null;
@@ -1471,6 +1495,26 @@ export function processIngest(inputState, payload, now = Date.now()) {
         byId.count = parseCount(target.count);
       }
     }
+    // «2х тримають курс на Замглай» → дві відповіді на нього: «Далі на Замглай» і «Далі на Пакуль» — група розійшлася:
+    // друга гілка відділяє одну ціль (далі кожна відповідь іде своєю гілкою)
+    if (byId && payload.replyTo != null && !isClearStatus(target) && !isDeleted(byId)) {
+      const dest = normalizePosition(target.destination_coordinates) || normalizePosition(target.coordinates);
+      const br = byId.branch;
+      if ((byId.count || 1) >= 2 && isRegionalSource(payload) && br && br.parent === String(payload.replyTo)
+        && br.id !== String(payload.id) && at - br.at <= 5 * 60_000 && dest && br.dest && haversineKm(dest, br.dest) > 10) {
+        const from = { ...(guessAt(byId, at) || byId.position) };
+        byId.count = (byId.count || 1) - 1;
+        const twin = ensureMarker(state, payload, { ...target, count: 1 }, from, at);
+        twin.count = 1;
+        events.push(event('marker:update', byId), event('marker:create', twin));
+        logs.push(`group ${byId.id} branched → ${twin.id}`);
+        byId = twin;
+        viaReply = true;
+      }
+      if (!(byId.branch && byId.branch.parent === String(payload.replyTo))) {
+        byId.branch = { parent: String(payload.replyTo), id: String(payload.id), at, dest };
+      }
+    }
     const rawMode = String(target.mode || '').toLowerCase();
     if (rawMode === 'touch') {
       if (byId && !isDeleted(byId)) { noteMessage(byId, payload, target); byId.lastSeenAt = Math.max(byId.lastSeenAt || 0, at); logs.push(`thread continues ${byId.id}`); }
@@ -1561,6 +1605,15 @@ export function processIngest(inputState, payload, now = Date.now()) {
       // «Дорозвідка», «без фіксації» — ціль загубили, а не збили: з мапи прибираємо, але 10 хв
       // тримаємо в пам'яті (як зниклу за часом) — нове повідомлення її поверне.
       const lost = /^(lost|clear)$|дорозвідк|без фіксац|не фіксу|зник|втрат/i.test(String(target?.status || '')) && !downStatus;
+      // «Залишив межі Херсонщини. Локаційно чисто в області» — обласний канал знімає лише свою область: ціль, яку вже ведуть
+      // над іншою областю (загальний канал: «Миколаївщина: →Баштанка»), летить далі
+      if (isRegionalSource(payload) && !downStatus) {
+        for (const id of [...ids]) {
+          const m = state.markers[id];
+          const now_ = m?.rowRegion?.region || m?.region;
+          if (now_ && oblastKey(now_) !== oblastKey(payload.region)) { ids.delete(id); logs.push(`clear of ${payload.region} skips ${id} (now over ${now_})`); }
+        }
+      }
       for (const id of ids) {
         const m = state.markers[id];
         // «Мінус» про групу ×2: збито одну — решта летить далі
@@ -1996,6 +2049,11 @@ export function processIngest(inputState, payload, now = Date.now()) {
       if (last && at < last.at - 500) {
         // повідомлення старше за останній фікс (затримка в черзі) — позицію не відкочуємо
         logs.push(`stale fix ignored for ${marker.id}: ${source}`);
+        // …але модель з карти (Герань-5К5) — правда й для старішого знімка: тип беремо
+        upgradeType(marker, target);
+        noteMessage(marker, payload, target);
+        claimed.add(marker.id);
+        events.push(event('marker:update', marker));
         continue;
       }
       upgradeType(marker, target);
@@ -2083,15 +2141,21 @@ export function processIngest(inputState, payload, now = Date.now()) {
 
   // «Другий реактивний також тут, 2 на Високогірне»: група виросла, бо до неї долучилася інша ціль того ж каналу —
   // ту іншу прибираємо, інакше на мапі одна й та сама ціль двічі.
-  if (grown.length && isRegionalSource(payload) && JOIN_RE.test(String(payload.text || ''))) {
+  // «2х реактивні тримають курс на Замглай» у гілці однієї з двох цілей, які канал вів окремо, — вони тепер разом:
+  // друга ціль цього ж каналу поруч (≤60 км) вливається в групу
+  const joinWord = JOIN_RE.test(String(payload.text || ''));
+  const groupWord = !joinWord && payload.replyTo != null && GROUP_COUNT_RE.test(String(payload.text || ''));
+  const channelPrefix = `${payload.channelId ?? ''}:`;
+  if (grown.length && isRegionalSource(payload) && (joinWord || groupWord)) {
     for (const { marker, by } of grown) {
       const here = guessAt(marker, at) || marker.position;
       if (!here) continue;
       const others = Object.values(state.markers)
         .filter((m) => m.id !== marker.id && !isDeleted(m) && !claimed.has(m.id) && m.kind === marker.kind
-          && String(m.region || '') === String(marker.region || '') && (guessAt(m, at) || m.position))
+          && (groupWord ? (m.messages || []).some((r) => String(r).startsWith(channelPrefix)) : String(m.region || '') === String(marker.region || ''))
+          && (guessAt(m, at) || m.position))
         .map((m) => ({ m, km: haversineKm(here, guessAt(m, at) || m.position) }))
-        .filter((x) => x.km <= 40)
+        .filter((x) => x.km <= (groupWord ? 60 : 40))
         .sort((a, b) => a.km - b.km);
       let left = by;
       for (const { m } of others) {
@@ -2157,6 +2221,9 @@ export function processIngest(inputState, payload, now = Date.now()) {
       if (da && db && haversineKm(da, db) > 40 && angleDiff(initialBearing(pa, da), initialBearing(pb, db)) > 60) continue;
       reg.messages = [...new Set([...(reg.messages || []), ...(nat.messages || [])])].slice(-40);
       reg.count = Math.max(reg.count || 1, nat.count || 1);
+      // «→ЧЗВ/Житомирщина» загального каналу: курс веде обласний, але куди ціль піде далі (область) — запамʼятовуємо
+      const hints = [nat.destination?.label, ...(nat.waypoints || []).map((w) => w?.name || w?.label), ...(nat.nextOblasts || [])].filter((s) => /област|щина|ччина/i.test(String(s || '')));
+      if (hints.length) reg.nextOblasts = [...new Set([...(reg.nextOblasts || []), ...hints])].slice(-4);
       reg.updatedAt = now;
       logs.push(`national duplicate ${nat.id} → ${reg.id}`);
       events.push(softDelete(nat, 'merged', now));
@@ -2195,8 +2262,52 @@ export function processIngest(inputState, payload, now = Date.now()) {
       logs.push(`cross-oblast chain ${old.id} → ${fresh.id}`);
       events.push(softDelete(old, 'merged', now));
       events.push(event('marker:update', fresh));
+      fresh.chainedFrom = old.id;
       break;
     }
+  }
+
+  // Група через межу областей: житомирський канал «1×РБпЛА курсом на Народичі, за ним змейкою ще 2» (нова ×3 від кордону),
+  // а з Чернігівщини через Водосховище / ЧЗВ «→Житомирщина» вже летять поодинці ті самі реактивні — це вони: зливаємо
+  // (до кількості нової групи) ті, що летять у її область чи носом на неї.
+  // «1×РБпЛА на Народичі, за ним змейкою ще 2» — «ще 2» тут про ту саму групу (за ним / слідом), а не нові цілі
+  const saidNew = NEW_TARGET_RE.test(placeless(payload?.text)) && !/за\s+(ним|нею|ними)|слідом/iu.test(String(payload?.text || ''));
+  for (const fresh of liveMarkers(state)) {
+    // лише група, яку створило саме це повідомлення, і без «+2», «ще 2», «нові» (тоді канал прямо каже, що це інші цілі)
+    if (saidNew || !isRegionalSource(payload) || !['uav', 'jet'].includes(fresh.kind) || (fresh.createdAt || 0) !== now || fresh.chainedFrom || (fresh.count || 1) < 2 || !fresh.region) continue;
+    const fp = positionAt(fresh, at) || fresh.position;
+    if (!fp) continue;
+    const fd = fresh.destination ? normalizePosition(fresh.destination) : null;
+    const into = oblastKey(fresh.region);
+    const cands = liveMarkers(state).filter((old) => old !== fresh && kindFits(old.kind, fresh.kind) && shortType(old) === shortType(fresh)
+      && (old.createdAt || 0) < (fresh.createdAt || 0) && oblastKey(old.region) !== into && !claimed.has(old.id))
+      .map((old) => {
+        const op = positionAt(old, at) || old.position;
+        if (!op) return null;
+        const d = Math.min(haversineKm(op, fp), fd ? haversineKm(op, fd) : Infinity);
+        const labels = [old.destination?.label, ...(old.waypoints || []).map((w) => w?.name || w?.label), ...(old.nextOblasts || [])].filter(Boolean).map((s) => oblastKey(canonicalOblast(s)));
+        const named = labels.includes(into);
+        const nose = Number.isFinite(old.bearing) && (angleDiff(old.bearing, initialBearing(op, fp)) <= 45 || (fd && angleDiff(old.bearing, initialBearing(op, fd)) <= 45));
+        return d <= 150 && (named || nose) ? { old, op, d } : null;
+      }).filter(Boolean).sort((a, b) => a.d - b.d);
+    let left = (fresh.count || 1);
+    const taken = [];
+    for (const c of cands) {
+      if ((c.old.count || 1) > left) continue;
+      left -= c.old.count || 1;
+      taken.push(c);
+      if (left <= 0) break;
+    }
+    if (!taken.length) continue;
+    const lead = taken[0];
+    for (const { old } of taken) {
+      fresh.messages = [...new Set([...(old.messages || []), ...(fresh.messages || [])])].slice(-40);
+      logs.push(`cross-oblast group ${old.id} → ${fresh.id}`);
+      events.push(softDelete(old, 'merged', now));
+    }
+    fresh.position = { lat: lead.op.lat, lon: lead.op.lon }; fresh.t0 = at; fresh.rejoin = null; fresh.approx = false;
+    if (fd) fresh.bearing = initialBearing(lead.op, fd);
+    events.push(event('marker:update', fresh));
   }
 
   // Карта обласного каналу показує всю його область: шахед/реактивний цієї області, якого на карті немає
@@ -2240,7 +2351,9 @@ function leftUkraine(marker, now) {
   if (isDeleted(marker) || !['uav', 'jet', 'other'].includes(marker.kind) || marker.estimated) return false;
   const p = positionAt(marker, now);
   if (!p) return false;
-  if (abroadPoint(p)) return true;
+  // ще за кордоном, але летить до пункту в Україні («на Сеньківку» — старт від кордону вийшов по той бік): заходить, а не вилітає
+  const dest = normalizePosition(marker.destination);
+  if (abroadPoint(p)) return !(dest && !abroadPoint(dest) && futurePathFrom(marker, now).length);
   if (futurePathFrom(marker, now).length) return false;
   const h = marker.t0 && marker.speedKmh ? walk(marker, Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh).bearing : marker.bearing;
   const before = positionAt(marker, now - 60_000);

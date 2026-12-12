@@ -488,3 +488,14 @@ test('Kropuvainfo: «Реактивний залітає через Заваді
     ai: { targets: [{ type: JT, mode: 'over', count: 1, region: K, location_name: 'Нове', coordinates: nove.coordinates }] } }, T + 60_000));
   assert.equal(live(state).length, 1);
 });
+
+test('Kropuvainfo: карта з підписом «Приблизна ситуація … [Герань-5]» виправляє ціль, яку канал веде гілкою, а не створює нову', () => {
+  const K = 'Кіровоградська область', G5 = 'Реактивний БпЛА «Герань-5»';
+  let { state } = processIngest(createState(), { channelId: 'Kropuvainfo', id: 1, region: K, text: 'В область йде реактивний з Миколаївщини курс на Побузьке ⚠️ [Герань-5]',
+    ai: { targets: [course(G5, K, 'Побузьке', 48.1635, 30.5943)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Kropuvainfo', id: 2, replyTo: 1, region: K, text: 'Курс на Сабатинівку',
+    ai: { targets: [course(G5, K, 'Сабатинівка', 48.161, 30.1857)] } }, T + 180_000));
+  ({ state } = processIngest(state, { channelId: 'Kropuvainfo', id: 3, region: K, text: '⚠️ Приблизна ситуація по області станом на 12:03. [Герань-5]',
+    ai: { targets: [{ type: G5, mode: 'over', count: 1, region: K, coordinates: { lat: 48.14, lon: 30.27 }, position_source: 'map', position_error_km: 8 }] } }, T + 240_000));
+  assert.equal(live(state).length, 1);
+});

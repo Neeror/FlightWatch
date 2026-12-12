@@ -570,7 +570,8 @@ function mergeCandidate(state, target, position, at = Date.now(), claimed = new 
     // …або саме в пункті, куди гілка її щойно вела («На Краснопілля» → окремий пост «Краснопілля/Шевчік/Тополя/ЮМЗ»)
     const atThreadDest = !errKm && threadLed(m, channel, at) && m.destination && at - (m.courseAt || 0) <= 5 * 60_000
       && haversineKm(normalizePosition(m.destination) || m.destination, position) <= 5;
-    if (topLevelTyped && threadLed(m, channel, at) && !atThreadDest && (errKm || Math.min(haversineKm(guessAt(m, at) || m.position, position), haversineKm(m.position, position)) > 15)) continue;
+    // (карта каналу — знімок його ж цілей, у тому числі тих, що він веде гілкою: правило не для неї)
+    if (topLevelTyped && target?.position_source !== 'map' && threadLed(m, channel, at) && !atThreadDest && (errKm || Math.min(haversineKm(guessAt(m, at) || m.position, position), haversineKm(m.position, position)) > 15)) continue;
     // Відповідь на ІНШИЙ пост цього ж каналу (інша гілка): ціль, якої той пост не стосується і чия позиція лише
     // оцінка (старт від кордону), або батьківський пост уже веде іншу ціль — це не вона.
     if (payload?.replyTo != null && (m.messages || []).some((r) => r.startsWith(`${channel}:`))) {

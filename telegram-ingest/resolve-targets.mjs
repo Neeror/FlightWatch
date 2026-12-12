@@ -11,7 +11,7 @@
 import fs from 'node:fs';
 import { findLocation, regionCentroid } from './gazetteer.mjs';
 import { findLandmark as curatedLandmark } from './city-landmarks.mjs';
-import { findCityDistrict, findOsmPlace } from './osm-places.mjs';
+import { findCityDistrict, findOsmPlace, findOsmNamesakes } from './osm-places.mjs';
 
 // Район обласного центру: спершу вручну перевірені, далі мікрорайони з OpenStreetMap
 const findLandmark = (name, region) => curatedLandmark(name, region) || findCityDistrict(name, region);
@@ -157,11 +157,17 @@ const FAR_KM = 130;
 function isCommunityCentre(entry) {
   const base = String(entry?.base || entry?.name || '').toLowerCase().replace(/\(.*$/u, '').trim();
   const community = String(entry?.community || '').toLowerCase().trim();
-  return Boolean(base && community && community.startsWith(base.slice(0, Math.max(4, base.length - 1))));
+  // «Кринички» → «Криничанська»: основа міняється в прикметнику — порівнюємо без двох останніх літер
+  return Boolean(base && community && community.startsWith(base.slice(0, Math.max(4, base.length - (base.length >= 7 ? 2 : 1)))));
 }
 
-export function channelAwareResolver(resolveName, channelRegion) {
+export function channelAwareResolver(resolveName, channelRegion, context = []) {
   const centre = channelRegion ? regionCentroid(channelRegion) : null;
+  // Де зараз і куди летять живі цілі: «→Білики» (Полтавщина) — то селище біля Кобеляк, куди летить ціль,
+  // а не однойменне село під Лубнами
+  const livePoints = (Array.isArray(context) ? context : []).flatMap((m) => [m?.position, m?.destination])
+    .filter((p) => p && Number.isFinite(p.lat) && Number.isFinite(p.lon));
+  const closestLive = (p) => livePoints.reduce((d, q) => Math.min(d, distanceKm(p, q)), Infinity);
   return async function resolve(name, target, near, { asDestination = false, trusted = true } = {}) {
     const region = target?.region || null;
     const regions = [...new Set([region, channelRegion].filter(Boolean))];
@@ -189,11 +195,17 @@ export function channelAwareResolver(resolveName, channelRegion) {
     // Довідник знає однойменне село області, але далеко від цілі, а OpenStreetMap — поруч з нею («Підгірне» біля Новосолоного,
     // а не на півдні області): беремо те, що поруч.
     // лише від надійного якоря (попереднє місце цієї ж цілі, карта): випадкова ціль каналу — не підказка («Лука» біля Києва)
-    if (trusted && found?.ok && near && !['landmark', 'major-city', 'regional-verified'].includes(found.method) && distanceKm(near, found.coordinates) > 25) {
+    if (trusted && found?.ok && near && !(found.entry && isCommunityCentre(found.entry) && distanceKm(near, found.coordinates) <= 80) && !['landmark', 'major-city', 'regional-verified'].includes(found.method) && distanceKm(near, found.coordinates) > 25) {
       // двоє однойменних сіл в області (Осьмаки біля Мени й під Сосницею): поруч із ціллю — те, про яке канал
       const osmNear = findOsmPlace(name, regions, near, { exact: true });
       const far = distanceKm(near, found.coordinates);
       if (osmNear && distanceKm(near, osmNear.coordinates) <= 40 && (far > 80 || distanceKm(near, osmNear.coordinates) * 2 < far)) return osmNear;
+    }
+    // Без надійного якоря: однойменні пункти області — той, біля якого вже летить жива ціль (≤40 км), а знайдений далеко (>80 км)
+    if (found?.ok && livePoints.length && !['landmark', 'major-city', 'regional-verified'].includes(found.method) && closestLive(found.coordinates) > 80) {
+      const twins = findOsmNamesakes(name, regions).filter((t) => distanceKm(t.coordinates, found.coordinates) > 20);
+      const best = twins.map((t) => ({ t, d: closestLive(t.coordinates) })).sort((a, b) => a.d - b.d)[0];
+      if (best && best.d <= 40) return best.t;
     }
     // Ціль-«якір» далеко від міста, але назва — і район міста, і село: беремо ближче до якоря.
     // Якір буває хибним (сусідня область, попередня помилка) — тож лише порівняння, не заборона.
@@ -234,8 +246,8 @@ export function channelAwareResolver(resolveName, channelRegion) {
   };
 }
 
-export async function resolveTargets(analysis, payload, context, { resolveName: rawResolve, georefs = null, onResolved = null, onUnresolved = null } = {}) {
-  const resolveName = channelAwareResolver(rawResolve, canonicalRegion(payload?.region) || null);
+export async function resolveTargets(analysis, payload, context, { resolveName: rawResolve, georefs = null, onResolved = null, onUnresolved = null, liveContext = null } = {}) {
+  const resolveName = channelAwareResolver(rawResolve, canonicalRegion(payload?.region) || null, liveContext || context);
   const near = context[0]?.position || null;
   const maps = georefs || buildGeorefs(analysis, { region: canonicalRegion(payload.region) });
   const out = [];

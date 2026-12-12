@@ -286,3 +286,67 @@ test('точка без курсу на Черкащині (Горбані) + «
   assert.equal(live(state).length, 1);
   assert.equal(live(state)[0].destination.label, 'Богуслав');
 });
+
+test('«Полтавщина: →Кременчук з Кіровоградщини» — не ціль, що вже летить Полтавщиною; «Додатково з\'явився … на Кременчук» — та сама нова', () => {
+  const P = 'Полтавська область';
+  let { state } = processIngest(createState(), { channelId: 'kudy_letyt', id: 1, region: null, text: '**Полтавщина: **Реактивний БпЛА курсом на Кобеляки з Харківщини',
+    ai: { targets: [course(JT, P, 'Кобеляки', 49.15, 34.2, { from_location: 'Харківська область' })] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, region: null, text: '**Полтавщина: **Реактивний БпЛА курсом на Білики',
+    ai: { targets: [course(JT, P, 'Білики', 49.259, 34.269)] } }, T + 3 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 3, region: null, text: '**Полтавщина: **Реактивний БпЛА курсом на Кременчук з Кіровоградщини',
+    ai: { targets: [course(JT, P, 'Кременчук', 49.07, 33.42, { from_location: 'Кіровоградська область' })] } }, T + 7 * 60_000));
+  assert.equal(live(state).length, 2);
+  assert.ok(live(state).some((m) => m.destination.label === 'Білики'));
+  ({ state } = processIngest(state, { channelId: 'StrategicaviationT', id: 4, region: null, text: '⚠️ Додатково з\'явився реактивний БпЛА курсом на Кременчук!',
+    ai: { targets: [course(JT, P, 'Кременчук', 49.07, 33.42)] } }, T + 8 * 60_000));
+  assert.equal(live(state).length, 2);
+});
+
+test('«Черкащина: →Сміла з Полтавщини» — ціль, яку канал вів Полтавщиною (Білики → Семенівка → Глобине)', () => {
+  const P = 'Полтавська область';
+  let { state } = processIngest(createState(), { channelId: 'kudy_letyt', id: 1, region: null, text: '**Полтавщина: **Реактивний БпЛА курсом на Білики',
+    ai: { targets: [course(JT, P, 'Білики', 49.259, 34.269)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, region: null, text: '**Полтавщина: **Реактивний БпЛА курсом на Семенівку',
+    ai: { targets: [course(JT, P, 'Семенівка', 49.6, 33.17)] } }, T + 4 * 60_000));
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 3, region: null, text: '**Полтавщина: **Реактивний БпЛА курсом на Глобине',
+    ai: { targets: [course(JT, P, 'Глобине', 49.39, 33.27)] } }, T + 8 * 60_000));
+  const before = live(state).length;
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 4, region: null, text: '**Черкащина: ** Реактивний БпЛА курсом на Смілу з Полтавщини',
+    ai: { targets: [course(JT, 'Черкаська область', 'Сміла', 49.22, 31.89, { from_location: 'Полтавська область' })] } }, T + 13 * 60_000));
+  assert.equal(live(state).length, before);
+  assert.ok(live(state).some((m) => m.destination.label === 'Сміла'));
+});
+
+test('«Харківщина: →Сахновщина, →Ізюм, →Барвінкове» — ціль на Барвінкове бере свій рядок, дубля немає', () => {
+  const H = 'Харківська область';
+  let { state } = processIngest(createState(), { channelId: 'monitor1654', id: 1, region: H, text: 'Реактивний БПЛА на Барвінкове⚠️',
+    ai: { targets: [course(JT, H, 'Барвінкове', 48.905, 37.02)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, region: null,
+    text: '**Харківщина: ** Реактивний БпЛА курсом на Сахновщину Реактивний БпЛА курсом на Ізюм Реактивний БпЛА курсом на Барвінкове',
+    ai: { targets: [course(JT, H, 'Сахновщина', 49.15, 35.87), course(JT, H, 'Ізюм', 49.21, 37.25), course(JT, H, 'Барвінкове', 48.905, 37.02)] } }, T + 6 * 60_000));
+  assert.equal(live(state).filter((m) => m.destination.label === 'Барвінкове').length, 1);
+  assert.equal(live(state).length, 3);
+});
+
+test('«2х на Солоне» → відповідь «Перший повз Солоне на Новоолександрівку Другий на Запоріжжя» — пара розходиться від групи', () => {
+  let { state } = processIngest(createState(), { channelId: 'radar', id: 1, region: D, text: '2х невстановлених з ТОТ на Томаківку',
+    ai: { targets: [{ ...course('unknown', D, 'Солоне', 48.2, 34.87), count: 2 }] } }, T);
+  const group = live(state)[0];
+  const at = T + 4 * 60_000;
+  const here = positionAt(group, at);
+  ({ state } = processIngest(state, { channelId: 'radar', id: 2, replyTo: 1, region: D, text: 'Перший повз Солоне на Новоолександрівку Другий на Запоріжжя',
+    ai: { targets: [{ type: 'unknown', mode: 'over', count: 1, region: D, location_name: 'Солоне', coordinates: { lat: 48.2, lon: 34.87 },
+      target_point: 'Новоолександрівка', destination_coordinates: { lat: 48.3, lon: 34.6 } }, course('unknown', D, 'Запоріжжя', 47.84, 35.14)] } }, at));
+  assert.equal(live(state).length, 2);
+  const second = live(state).find((m) => m.destination.label === 'Запоріжжя');
+  assert.ok(haversineKm(second.position, here) < 30, JSON.stringify(second.position));
+});
+
+test('«Мінус» про групу ×2 — збито одну, друга лишається', () => {
+  let { state } = processIngest(createState(), { channelId: 'kudy_letyt', id: 1, region: null, text: '**Дніпропетровщина: **2х Реактивні БпЛА курсом на Дніпро',
+    ai: { targets: [{ ...course(JT, D, 'Дніпро', 48.46, 35.05), count: 2 }] } }, T);
+  ({ state } = processIngest(state, { channelId: 'kudy_letyt', id: 2, replyTo: 1, region: null, text: 'Мінус',
+    ai: { targets: [{ type: JT, mode: 'clear', count: 1, region: D, location_name: 'Дніпро', status: 'мінус' }] } }, T + 5 * 60_000));
+  assert.equal(live(state).length, 1);
+  assert.equal(live(state)[0].count, 1);
+});

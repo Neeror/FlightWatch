@@ -77,3 +77,8 @@ export function findOsmPlace(name, regions, near = null, { exact = false } = {})
   const ranked = list.map((e) => ({ e, d: km([near.lat, near.lon], [e.lat, e.lon]) })).sort((a, b) => a.d - b.d);
   return ranked[0].d + 10 < ranked[1].d ? hit(ranked[0].e, 'osm') : null;
 }
+
+/** Усі пункти з точно такою назвою в областях (однойменні села однієї області). */
+export function findOsmNamesakes(name, regions) {
+  return (INDEX.get(normalizeName(name)) || []).filter((e) => !regions?.length || regions.includes(e.region)).map((e) => hit(e, 'osm-namesake'));
+}

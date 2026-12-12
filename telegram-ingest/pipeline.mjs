@@ -201,8 +201,11 @@ function pumpAiQueue() {
       const aiLine = JSON.stringify({ ...payload, ai: analysis, aiProcessedAt: new Date().toISOString() });
       fs.appendFileSync(aiLogFile, aiLine + "\n", "utf8");
 
+      // усі живі цілі — щоб серед однойменних сіл вибрати те, куди вже летить ціль (і іншого каналу)
+      const liveContext = hasImages ? context : await loadContext('*');
       const resolvedTargets = await resolveTargets(analysis, payload, context, {
         resolveName,
+        liveContext,
         onResolved: (target, resolved) => {
           recordResolved(target, resolved, payload);
           if (dryRun) writeDryRun(payload, target, resolved);

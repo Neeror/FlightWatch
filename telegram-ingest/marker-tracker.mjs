@@ -384,7 +384,9 @@ function replyMarker(state, payload, target, rows, claimed, index = 0, at = mess
   const parent = payload?.replyTo ?? payload?.parentId;
   if (parent == null) return null;
   const text = String(payload?.text || '');
-  if (rowSaysNew(payload, index)) return null;
+  // «Перший … Другий …» про пару з гілки: перший рядок — та сама група, «другий» тут не нова ціль (її відщепить пізніше)
+  const pairFirst = index === 0 && /перш/iu.test(text) && /(^|[^\p{L}])друг(ий|а|ого)?([^\p{L}]|$)/iu.test(text);
+  if (!pairFirst && rowSaysNew(payload, index)) return null;
   const ref = `${payload.channelId ?? ''}:${parent}`;
   const kind = kindOf(target);
   const found = recallableMarkers(state).filter((m) => !claimed.has(m.id) && (m.messages || []).includes(ref));
@@ -701,9 +703,13 @@ function sameNamed(marker, target) {
 function nationalContinuation(state, payload, target, destination, at, claimed) {
   if (isRegionalSource(payload) || saysNew(payload, target)) return null;
   const kind = kindOf(target);
+  // «→Кременчук з Кіровоградщини»: не ціль, що вже летить у цій (Полтавській) області
+  const fromOblast = String(target.from_location || '');
+  const fromElsewhere = OBLAST_DEST_RE.test(fromOblast) && oblastKey(fromOblast) !== oblastKey(target.region || '');
   let best = null, bestGap = Infinity;
   for (const m of liveMarkers(state)) {
     if (claimed.has(m.id) || !kindFits(m.kind, kind) || typeClash(m, target) || m.regionalAt || !m.destination) continue;
+    if (fromElsewhere && oblastKey(m.region) === oblastKey(target.region || '')) continue;
     if (at - m.lastSeenAt > 15 * 60_000 || at < m.lastSeenAt - 60_000) continue;
     const dest = normalizePosition(m.destination);
     const here = guessAt(m, at) || m.position;
@@ -733,6 +739,16 @@ function nationalContinuation(state, payload, target, destination, at, claimed) 
   return best;
 }
 function crossChannelCourse(state, payload, target, destination, at, claimed) {
+  // «Додатково з'явився реактивний курсом на Кременчук» — нова для цього каналу, але інший канал щойно (≤4 хв)
+  // поставив нову ціль на той самий пункт: це вона ж
+  if (saysNew(payload, target) && !isRegionalSource(payload)) {
+    const kind = kindOf(target);
+    const channel = String(payload.channelId ?? '');
+    const twin = liveMarkers(state).find((m) => !claimed.has(m.id) && kindFits(m.kind, kind) && !typeClash(m, target)
+      && String(m.channelId ?? '') !== channel && at - (m.createdAt || 0) <= 4 * 60_000 && at >= (m.createdAt || 0) - 60_000
+      && m.destination && haversineKm(m.destination, destination) <= 5);
+    return twin || null;
+  }
   if (saysNew(payload, target) || freshEntry(state, payload, target, at)) return null;
   const kind = kindOf(target);
   const channel = String(payload.channelId ?? '');
@@ -886,7 +902,13 @@ function courseSuccessor(state, payload, target, destination, at, claimed) {
     if (topLevelTyped && threadLed(m, channel, at)) continue;
     // заходить з іншої області: лише ціль, що прийшла саме звідти («з Кіровоградщини» — та, що була на Кіровоградщині)
     // заходить з іншої області: не та ціль, яку цей канал уже двічі бачив над своїми пунктами (вона вже всередині)
-    if (fromElsewhere && (m.history || []).filter((h) => String(h.source?.channelId ?? '') === channel).length >= 2) continue;
+    // (але «Черкащина: →Сміла з Полтавщини» — саме та, що летить Полтавщиною, хоч канал і вів її там кілька разів)
+    if (fromElsewhere && oblastKey(m.region) !== oblastKey(fromOblast)
+      && (m.history || []).filter((h) => String(h.source?.channelId ?? '') === channel).length >= 2) continue;
+    // «Полтавщина: →Кременчук з Кіровоградщини»: ціль, що вже летить Полтавщиною (Кобеляки → Білики → Семенівка), — не вона
+    // (канал щонайменше двічі писав про неї в цій області; одна карта/згадка — ще ні: «з Кіровоградщини на Затишок»)
+    if (fromElsewhere && oblastKey(m.region) === oblastKey(target.region || payload.region || '')
+      && (m.messages || []).filter((r) => r.startsWith(`${channel}:`)).length >= 2) continue;
     // канал вів цю ціль (навіть якщо останнім її оновив інший канал)
     if (String(m.channelId ?? '') !== channel && !(m.messages || []).some((r) => r.startsWith(`${channel}:`))) continue;
     if (at - m.lastSeenAt > TRACKER_CONFIG.chainWindowMs || at < m.lastSeenAt - 60_000) continue;
@@ -897,7 +919,9 @@ function courseSuccessor(state, payload, target, destination, at, claimed) {
     if (region && mRegion && region !== mRegion) {
       const here = guessAt(m, at) || m.position;
       km = Math.min(km, here ? haversineKm(here, destination) : Infinity, ...(m.waypoints || []).map((w) => haversineKm(w, destination)));
-      if (km > 40) continue;
+      // «Черкащина: →Сміла з Полтавщини» — канал сам каже, звідки: ціль, яку він вів Полтавщиною, хоч до Сміли й 100 км
+      if (fromElsewhere && oblastKey(m.region) === oblastKey(fromOblast) && km <= 150) km = Math.min(km, TRACKER_CONFIG.chainRadiusKm - 1);
+      else if (km > 40) continue;
     }
     // зникла ціль поступається живій з подібним курсом: про живу канал писав щойно
     const score = km + (isDeleted(m) ? 15 : 0);
@@ -1265,6 +1289,18 @@ export function processIngest(inputState, payload, now = Date.now()) {
       && at - m.lastSeenAt <= TRACKER_CONFIG.chainWindowMs && (m.mentions || []).some((x) => stem(x) === word));
     if (named.length === 1) { reserved.set(target, named[0].id); claimed.add(named[0].id); }
   }
+  // Зведення загального каналу з кількома рядками («Харківщина: →Сахновщина, →Ізюм, →Барвінкове»): ціль, що вже летить
+  // саме на пункт одного з рядків, — цього рядка; інші рядки її не забирають (інакше «→Барвінкове» народжує дубль).
+  if (!isRegionalSource(payload) && targets.filter((t) => t && !t.target_id).length >= 2) {
+    for (const target of targets) {
+      if (!target || target.target_id || reserved.has(target) || isClearStatus(target) || String(target.mode || '').toLowerCase() !== 'course') continue;
+      const dest = normalizePosition(target.destination_coordinates);
+      if (!dest) continue;
+      const own = liveMarkers(state).filter((m) => !claimed.has(m.id) && kindFits(m.kind, kindOf(target)) && !typeClash(m, target)
+        && m.destination && at - m.lastSeenAt <= TRACKER_CONFIG.chainWindowMs && haversineKm(m.destination, dest) <= 3);
+      if (own.length === 1) { reserved.set(target, own[0].id); claimed.add(own[0].id); }
+    }
+  }
   // Зведення обласного каналу («Наразі в області: 1 на Шевченкове, 1 на Барвінкове») — нові курси для всіх цілей разом.
   // Зіставляємо весь список одразу (найменша сумарна розбіжність), а не рядок за рядком: інакше перший рядок забирає чужу ціль.
   if (regionSummary(payload)) {
@@ -1372,6 +1408,8 @@ export function processIngest(inputState, payload, now = Date.now()) {
       if (byId && live.length >= 2 && (byId.count || 1) >= 2
         && live.reduce((sum, t) => sum + parseCount(t.count), 0) === (byId.count || 1) && parseCount(target.count) < (byId.count || 1)) {
         logs.push(`group ${byId.id} split by rows: ×${byId.count} → ×${parseCount(target.count)}`);
+        // звідси стартують решта рядків цього поста («другий на Запоріжжя» — від групи, а не з-за ЛБЗ)
+        byId.rowSplitFrom = { at, pos: { ...(guessAt(byId, at) || byId.position) } };
         byId.count = parseCount(target.count);
       }
     }
@@ -1465,7 +1503,20 @@ export function processIngest(inputState, payload, now = Date.now()) {
       // «Дорозвідка», «без фіксації» — ціль загубили, а не збили: з мапи прибираємо, але 10 хв
       // тримаємо в пам'яті (як зниклу за часом) — нове повідомлення її поверне.
       const lost = /^(lost|clear)$|дорозвідк|без фіксац|не фіксу|зник|втрат/i.test(String(target?.status || '')) && !downStatus;
-      for (const id of ids) events.push(softDelete(state.markers[id], lost ? 'timeout' : 'cancelled', now));
+      for (const id of ids) {
+        const m = state.markers[id];
+        // «Мінус» про групу ×2: збито одну — решта летить далі
+        const gone = parseCount(target?.count);
+        if (downStatus && ids.size === 1 && (m.count || 1) > gone) {
+          m.count = (m.count || 1) - gone;
+          m.updatedAt = now;
+          claimed.add(m.id);
+          logs.push(`down 1 of group ${m.id}: ×${m.count + gone} → ×${m.count}`);
+          events.push(event('marker:update', m));
+          continue;
+        }
+        events.push(softDelete(m, lost ? 'timeout' : 'cancelled', now));
+      }
       if (!ids.size) logs.push(`cancellation matched nothing: ${targetText(target) || source}`);
       continue;
     }
@@ -1665,9 +1716,14 @@ export function processIngest(inputState, payload, now = Date.now()) {
         const rowCount = parseCount(target.count);
         // у зведенні («Станом на…») кількості точні: зайвий рядок — нова ціль, а не частина групи з іншого рядка
         const inSummary = regionSummary(payload);
+        // «Перший повз Солоне на Новоолександрівку, другий на Запоріжжя»: пара розходиться — другий від групи, хоч куди летить
+        const firstSecond = /перш/iu.test(String(payload.text || '')) && /(^|[^\p{L}])друг(ий|а|ого)?([^\p{L}]|$)/iu.test(String(payload.text || ''));
         const group = inSummary ? null : [...claimed].map((id) => state.markers[id]).find((m) => m && !isDeleted(m) && kindFits(m.kind, kindOf(target))
-          && (m.count || 1) > rowCount && m.destination && haversineKm(m.destination, destination) <= 15);
-        const splitFrom = group ? { ...(guessAt(group, at) || group.position) } : null;
+          && (m.count || 1) > rowCount && m.destination && (firstSecond || haversineKm(m.destination, destination) <= 15));
+        const rowSplit = group ? null : [...claimed].map((id) => state.markers[id]).find((m) => m && !isDeleted(m)
+          && m.rowSplitFrom?.at === at && kindFits(m.kind, kindOf(target)));
+        const splitFrom = group ? { ...(guessAt(group, at) || group.position) } : rowSplit ? { ...rowSplit.rowSplitFrom.pos } : null;
+        if (rowSplit) logs.push(`row split ${rowSplit.id} → new`);
         marker = ensureMarker(state, payload, target, splitFrom || start, at);
         if (entering) takeEntry(state, payload, target);
         if (group) {
@@ -2146,6 +2202,7 @@ export function serializeContext(state, { channelId, now = Date.now(), maxAgeMs 
     location: m.location,
     region: m.region,
     targetPoint: m.targetPoint,
+    destination: m.destination ? { lat: m.destination.lat, lon: m.destination.lon, label: m.destination.label } : null,
     directionText: m.directionText,
     messages: (m.messages || []).slice(-6),
     speedKmh: m.speedKmh,

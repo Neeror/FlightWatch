@@ -91,7 +91,8 @@ for (const { p, at } of items) {
   // карти: розмітка з картою (refs + m) потребує саме зображення для привʼязки — беремо файли з media повідомлення
   const files = (p.media || []).filter((m) => m?.path).map((m) => path.join(root, 'telegram-ingest', m.path));
   if (files.length) Object.defineProperty(ai, 'imageFiles', { value: files, enumerable: false });
-  const resolved = await resolveTargets(ai, p, context, { resolveName });
+  const liveContext = serializeContext(state, { channelId: '', now: at, limit: 20 });
+  const resolved = await resolveTargets(ai, p, context, { resolveName, liveContext });
   const center = p.region ? regionCentroid(p.region) : null;
   for (const t of resolved) for (const [what, c, label] of [['pos', t.coordinates, t.location_name], ['dest', t.destination_coordinates, t.target_point]]) {
     if (!c || !center) continue;

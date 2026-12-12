@@ -191,10 +191,9 @@ test('serialized marker carries a position, bearing and server time for the clie
   assert.equal(serializeMarkers(withCourse.state, T + 1_000)[0].bearing, 120);
 });
 
-test('курс лише з повороту іконки карти малює іконку, але не рухає ціль', () => {
-  const result = processIngest(createState(), post(1, [uav({ position_source: 'map', position_error_km: 20, icon_course_deg: 270 })]), T);
+test('карта без поворота іконки й без курсу — ціль стоїть (курс не вигадуємо)', () => {
+  const result = processIngest(createState(), post(1, [uav({ position_source: 'map', position_error_km: 20 })]), T);
   const marker = Object.values(result.state.markers)[0];
-  assert.equal(marker.iconBearing, 270);
   assert.ok(!Number.isFinite(marker.bearing));
   assert.deepEqual(positionAt(marker, T + 30 * 60_000), marker.position);
 });

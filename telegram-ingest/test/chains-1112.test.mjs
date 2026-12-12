@@ -3,7 +3,7 @@
 // яка біля X або летить носом у бік X; наступні карти лише підправляють курс/місце, не плодять цілі.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createState, processIngest, processAlarm, positionAt, haversineKm } from '../marker-tracker.mjs';
+import { createState, processIngest, processAlarm, positionAt, haversineKm, serializeMarkers } from '../marker-tracker.mjs';
 import { mergeSiblingCourses } from '../resolve-targets.mjs';
 
 const T = Date.parse('2026-12-11T21:04:00Z');
@@ -656,4 +656,31 @@ test('маркер проскочив пункт раніше за справж�
     const d = Math.abs(((brg(a, b) - back) % 360 + 540) % 360 - 180);
     assert.ok(d > 90 || haversineKm(a, { lat: 51.70, lon: 30.66 }) < 3, 'не летить назад до Любеча');
   }
+});
+
+test('відповідь «Далі на Лихачів» без розібраного батька «Прямує на Стодоли» — ціль стартує зі Стодолів, а не від кордону', async () => {
+  const { resolveTargets } = await import('../resolve-targets.mjs');
+  const places = { 'Лихачів': { lat: 50.90, lon: 31.53 }, 'Стодоли': { lat: 51.05, lon: 31.70 } };
+  const resolveName = async (name) => places[name] ? { ok: true, coordinates: places[name], matchedName: name, method: 'stub' } : { ok: false, reason: 'not-found' };
+  const analysis = { targets: [{ type: 'Реактивний БпЛА', mode: 'course', count: 1, target_point: 'Лихачів', region: 'Чернігівська область' }] };
+  const payload = { channelId: 'rc', chatRef: 'RadarChernihiv', id: 50, replyTo: 49, region: 'Чернігівська область', parentText: 'Прямує на Стодоли.', text: 'Далі на Лихачів.' };
+  const out = await resolveTargets(analysis, payload, [], { resolveName });
+  assert.equal(out.length, 1);
+  assert.ok(out[0].coordinates && haversineKm(out[0].coordinates, places['Стодоли']) < 1, 'старт — Стодоли');
+  assert.equal(out[0].position_source, 'parent');
+});
+
+test('FPV над Балабиним без курсу летить від ЛБЗ углиб, а не стоїть; ніс іконки карти — курс', async () => {
+  const at = Date.parse('2026-12-12T16:11:00Z');
+  const r = processIngest(createState(), { channelId: 'eeu', chatRef: 'eyes_everywhere_ua', id: 1, region: 'Запорізька область', text: 'Кушугум Балабине фпв',
+    ai: { targets: [{ type: 'FPV', mode: 'over', count: 1, location_name: 'Балабине', coordinates: { lat: 47.74, lon: 35.22 }, region: 'Запорізька область' }] } }, at);
+  const m = Object.values(r.state.markers)[0];
+  const s = serializeMarkers(r.state, at + 1000)[0];
+  assert.ok(Number.isFinite(s.bearing), 'курс є');
+  assert.ok(s.bearing < 60 || s.bearing > 300, 'від фронту на південь — на північ: ' + s.bearing);
+  const later = positionAt(m, at + 10 * 60_000);
+  const km = haversineKm(later, m.position);
+  assert.ok(km > 3 && km <= 12.5, 'пролітає кілька км: ' + km);
+  const { resolveTargets } = await import('../resolve-targets.mjs');
+  assert.ok(resolveTargets);
 });

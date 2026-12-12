@@ -944,7 +944,7 @@ function paintTargets(){
     const meta=tip.querySelector('.tt-meta');
     const speed=selectedTarget.real&&!selectedTarget.still&&selectedTarget.sp>=1?Math.round(selectedTarget.marker?.cruiseKmh||selectedTarget.sp)+' км/год':'швидкість невідома';
     const hd=selectedTarget.real&&selectedTarget.vh!=null?selectedTarget.vh:selectedTarget.hd;
-    const course=selectedTarget.real&&!selectedTarget.still&&Number.isFinite(hd)?Math.round(hd)+'°':'курс невідомий';
+    const course=selectedTarget.real&&!selectedTarget.still&&Number.isFinite(hd)?'курс '+Math.round(hd)+'° ('+['пн','пн-сх','сх','пд-сх','пд','пд-зх','зх','пн-зх'][Math.round(((hd%360)+360)%360/45)%8]+')'+(selectedTarget.marker?.fpvInward&&!selectedTarget.dest?' від ЛБЗ':''):'курс невідомий';
     const parts=[speed,course];
     if(selectedTarget.approx)parts.push('позиція орієнтовна');
     if(selectedTarget.count>1)parts.push(selectedTarget.count+' цілей');
@@ -1022,7 +1022,7 @@ function loop(now){
       // як на сервері (walk): після пункту вдвічі повільніше і не далі за 25 км, без пункту — 8 км;
       // інакше маркер відлітає, а нова серверна точка опиняється позаду — і ціль «сама» розвертається
       const cityPart=/,/.test(String(tg.dest&&tg.dest.label||''));
-      const overCap=(tg.marker&&tg.marker.loiter)||tg.t.id==='fpv'?0:tg.t.role==='msl'||tg.t.id==='kab'||cityPart?2:25;
+      const overCap=(tg.marker&&tg.marker.loiter)?0:tg.t.id==='fpv'||tg.t.id==='molnia'?12:tg.t.role==='msl'||tg.t.id==='kab'||cityPart?2:25;
       // сервер каже, скільки ціль ще може пролетіти за останньою точкою (overLeft): нова база не дає їй знову «повних» 25 км
       const restKm=tg.marker&&Number.isFinite(tg.marker.overLeft)?tg.marker.overLeft:null;
       const axisAt=(trav)=>{

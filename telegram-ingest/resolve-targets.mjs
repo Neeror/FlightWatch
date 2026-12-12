@@ -140,8 +140,9 @@ export function buildGeorefs(analysis, { region = null, readFile = fs.readFileSy
  * доки наступна точка не дасть виміряний курс.
  */
 function setMapCourse(target, course, iconOnly) {
+  // ніс іконки на карті — це і є напрямок польоту (користувач 12.12: «з карти курс є, а пише курс невідомий»)
   if (iconOnly) target.icon_course_deg = course;
-  else target.course_deg = course;
+  target.course_deg = course;
 }
 
 const OBLAST_WORD = /(щин|област|обл\.?$)/iu;
@@ -367,6 +368,19 @@ export async function resolveTargets(analysis, payload, context, { resolveName: 
           from = anywhere?.ok && distanceKm(anywhere.coordinates, destPoint) <= 150 ? anywhere : null;
         }
         if (from?.ok) cleaned.coordinates = from.coordinates;
+      }
+    }
+
+    // Відповідь у гілці («Далі на Лихачів»), а ціль гілки нам невідома (батьківський пост не розібрано): ціль уже біля пункту
+    // батьківського поста («Прямує на Стодоли») — стартує звідти, а не від кордону за 100 км (користувач 12.12)
+    if (mode === 'course' && !mapPos && !cleaned.coordinates && !previous && !target.target_id && payload?.replyTo != null
+      && payload?.parentText && cleaned.destination_coordinates) {
+      const PLACE_RE = /(?:^|[\s(])(?:на|до|повз|над|біля|в районі|через|від)\s+((?:[А-ЯІЇЄҐ][\p{L}'’ʼ-]+)(?:[\s-][А-ЯІЇЄҐ][\p{L}'’ʼ-]+)?)/gu;
+      const names = [...String(payload.parentText).matchAll(PLACE_RE)].map((m) => m[1]).filter((n) => !/щин|ччин|област/iu.test(n));
+      for (const name of names.reverse().slice(0, 2)) {
+        const hit = await resolveName(name, { ...target, region }, cleaned.destination_coordinates);
+        const km = hit?.ok ? distanceKm(hit.coordinates, cleaned.destination_coordinates) : Infinity;
+        if (km > 3 && km <= 80) { cleaned.coordinates = hit.coordinates; cleaned.position_source = 'parent'; cleaned.parent_place = hit.matchedName || name; break; }
       }
     }
 

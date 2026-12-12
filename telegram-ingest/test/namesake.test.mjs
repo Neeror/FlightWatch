@@ -39,3 +39,11 @@ test('довідник: «Тростянець (Гайсинський райо�
   const d = findLocation('Дубляни', 'Львівська область');
   assert.ok(Math.abs(d.coordinates.lat - 49.90) < 0.05, JSON.stringify(d.coordinates));
 });
+
+test('«1 Михайлівка» за ціллю біля Підпорожнянки — Михайлівка під Запоріжжям, а не перевірена на ТОТ за 70 км', async () => {
+  const ctx = [{ position: { lat: 47.92, lon: 35.14 }, region: 'Запорізька область' }];
+  const hit = await channelAwareResolver(offline, 'Запорізька область', ctx)('Михайлівка', { region: 'Запорізька область' }, null, { asDestination: false, trusted: false });
+  assert.ok(hit.coordinates.lat > 47.9, JSON.stringify(hit.coordinates));
+  const plain = await channelAwareResolver(offline, 'Запорізька область', [])('Михайлівка', { region: 'Запорізька область' }, null, { asDestination: false, trusted: false });
+  assert.ok(plain.coordinates.lat < 47.4, JSON.stringify(plain.coordinates));
+});

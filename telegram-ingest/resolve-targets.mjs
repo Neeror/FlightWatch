@@ -202,6 +202,13 @@ export function channelAwareResolver(resolveName, channelRegion, context = []) {
       if (osmNear && distanceKm(near, osmNear.coordinates) <= 40 && (far > 80 || distanceKm(near, osmNear.coordinates) * 2 < far)) return osmNear;
     }
     // Без надійного якоря: однойменні пункти області — той, біля якого вже летить жива ціль (≤40 км), а знайдений далеко (>80 км)
+    // Перевірений пункт області (регіональний довідник) — лише коли тезка просто біля живої цілі (≤15 км), а він сам за 40+ км:
+    // «1 Михайлівка 1 Річне» за ціллю біля Підпорожнянки — Михайлівка під Запоріжжям, а не на ТОТ
+    if (found?.ok && livePoints.length && found.method === 'regional-verified' && closestLive(found.coordinates) > 40) {
+      const twin = findOsmNamesakes(name, regions).filter((t) => distanceKm(t.coordinates, found.coordinates) > 20)
+        .map((t) => ({ t, d: closestLive(t.coordinates) })).sort((a, b) => a.d - b.d)[0];
+      if (twin && twin.d <= 15) return twin.t;
+    }
     if (found?.ok && livePoints.length && !['landmark', 'major-city', 'regional-verified'].includes(found.method) && closestLive(found.coordinates) > 50) {
       // (або ближче, 50–80 км, коли тезка зовсім поруч з ціллю, ≤20 км: «Юрківка» біля Текучі, а не під Звенигородкою)
       const far = closestLive(found.coordinates);

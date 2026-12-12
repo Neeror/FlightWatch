@@ -130,9 +130,11 @@ function kindFits(markerKind, kind) {
 }
 
 /** Канал уточнив тип цілі, яку досі знали як «невідому», — беремо уточнений. */
-function upgradeType(marker, target) {
+// «Все ж обидва реактивні», «виявився реактивним», «це не шахед, а реактив» — канал виправляє тип цілі, яку сам же назвав
+const TYPE_CORRECTION_RE = /вс[еі]\s*ж|виявив|виявилис|насправді|уточнен|не\s+шахед/iu;
+function upgradeType(marker, target, payload = null) {
   if (kindOf(target) === 'other') return;
-  if (marker.kind === 'other') {
+  if (marker.kind === 'other' || (['uav', 'shahed'].includes(marker.kind) && kindOf(target) === 'jet' && TYPE_CORRECTION_RE.test(String(payload?.text || '')))) {
     marker.kind = kindOf(target);
     marker.type = labelType(target);
     marker.typeKey = typeKey(target);
@@ -288,6 +290,10 @@ function noteMessage(marker, payload, target = null) {
   if (payload?.id == null) return;
   const ref = `${payload.channelId ?? ''}:${payload.id}`;
   marker.messages = [...(marker.messages || []).filter((m) => m !== ref), ref].slice(-12);
+  // рядок зведення, з якого ціль: «Другий бере на Біленьке» у відповідь на «Загалом 1 на … 1 руслом на … 1 від …» — ціль 2-го рядка
+  const rows = Array.isArray(payload.ai?.targets) ? payload.ai.targets : [];
+  const row = target ? rows.indexOf(target) : -1;
+  if (row >= 0 && rows.length >= 2) marker.rowRefs = [...(marker.rowRefs || []).filter((r) => !r.startsWith(ref + '#')), `${ref}#${row}`].slice(-8);
   // пост, на який відповідали про цю ціль: інша відповідь на нього ж — про неї ж
   const parent = payload.replyTo ?? payload.parentId;
   if (parent != null) {
@@ -380,16 +386,53 @@ function reachable(marker, target, at) {
   const [, hi] = profileFor(marker);
   return haversineKm(from, point) <= 60 + hi * hours * 1.2;
 }
+// «Другий підходить до Нового Запоріжжя» окремим постом одразу після зведення каналу «Загалом 1 Піски 1 Мар'ївка … 1 Василівка …»:
+// порядкове слово — номер рядка останнього зведення (не старше 6 хв), а не нова ціль
+function latestSummaryRow(state, payload, target, rows, claimed, at) {
+  const text = String(payload?.text || '');
+  const word = (text.match(/^\s*(перш|друг|трет|четверт)(?:ий|ого|а|ій)(?=$|[^\p{L}])/iu) || [])[1];
+  if (!word || rows !== 1) return null;
+  const n = ['перш', 'друг', 'трет', 'четверт'].indexOf(word.toLowerCase());
+  const channel = String(payload.channelId ?? '');
+  const fresh = recallableMarkers(state).filter((m) => at - (m.lastSeenAt || 0) <= 6 * 60_000 && kindFits(m.kind, kindOf(target)));
+  const ids = fresh.flatMap((m) => (m.rowRefs || []).filter((r) => r.startsWith(channel + ':')).map((r) => Number(r.slice(channel.length + 1).split('#')[0])));
+  if (!ids.length) return null;
+  const last = Math.max(...ids);
+  const hit = fresh.filter((m) => !claimed.has(m.id) && (m.rowRefs || []).includes(`${channel}:${last}#${n}`));
+  return hit.length === 1 && reachable(hit[0], target, at) ? hit[0] : null;
+}
 function replyMarker(state, payload, target, rows, claimed, index = 0, at = messageTime(payload, Date.now())) {
   const parent = payload?.replyTo ?? payload?.parentId;
-  if (parent == null) return null;
+  if (parent == null) return latestSummaryRow(state, payload, target, rows, claimed, at);
   const text = String(payload?.text || '');
   // «Перший … Другий …» про пару з гілки: перший рядок — та сама група, «другий» тут не нова ціль (її відщепить пізніше)
-  const pairFirst = index === 0 && /перш/iu.test(text) && /(^|[^\p{L}])друг(ий|а|ого)?([^\p{L}]|$)/iu.test(text);
-  if (!pairFirst && rowSaysNew(payload, index)) return null;
+  const pairWording = /перш/iu.test(text) && /(^|[^\p{L}])друг(ий|а|ого)?([^\p{L}]|$)/iu.test(text);
+  const pairFirst = index === 0 && pairWording;
   const ref = `${payload.channelId ?? ''}:${parent}`;
   const kind = kindOf(target);
   const found = recallableMarkers(state).filter((m) => !claimed.has(m.id) && (m.messages || []).includes(ref));
+  // «Шахед … + реактивний …» → «Перший на Новопокровку Другий на Марганець»: батьківський пост уже дав дві окремі цілі —
+  // «другий» тут одна з них, а не нова (нова — лише відщеплення від групи ×2)
+  const pairOfParent = pairWording && index > 0 && recallableMarkers(state).filter((m) => (m.messages || []).includes(ref)).length >= 2;
+  // «Другий бере на Біленьке/Вищетарасівку» — один рядок із порядковим словом у відповідь на зведення: ціль того рядка зведення
+  const ordWord = (text.match(/(?:^|[^\p{L}])(перш|друг|трет|четверт)(?:ий|ого|а|ій)(?=$|[^\p{L}])/iu) || [])[1];
+  if (ordWord && rows === 1 && !pairWording) {
+    const n = ['перш', 'друг', 'трет', 'четверт'].indexOf(ordWord.toLowerCase());
+    const hit = recallableMarkers(state).filter((m) => !claimed.has(m.id) && (m.rowRefs || []).includes(`${ref}#${n}`) && kindFits(m.kind, kind));
+    if (hit.length === 1) return hit[0];
+  }
+  // «Останній на Запоріжжя» у відповідь на «Перший … Другий …»: остання з цілей гілки (найпізніша), а не нова («ще 2х» — про інших)
+  if (rows === 1 && /^\s*останн(ій|я|ього)(?=$|[^\p{L}])/iu.test(text)) {
+    const ofParent = found.filter((m) => kindFits(m.kind, kind)).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    if (ofParent.length) return ofParent[0];
+  }
+  if (!pairFirst && !pairOfParent && rowSaysNew(payload, index)) return null;
+  // «Перший на Софіївку Другий на Марганець» у відповідь на пост, що дав рівно стільки ж цілей: рядки — за порядком появи
+  if (pairWording && rows >= 2) {
+    const ofParent = recallableMarkers(state).filter((m) => (m.messages || []).includes(ref))
+      .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0) || Number(String(a.id).replace(/\D/g, '')) - Number(String(b.id).replace(/\D/g, '')));
+    if (ofParent.length === rows && ofParent[index] && !claimed.has(ofParent[index].id)) return ofParent[index];
+  }
   const fits = found.filter((m) => kindFits(m.kind, kind) || !TYPE_WORD_RE.test(text));
   // Батьківський пост вів кілька цілей («1 від космосу на піски 1 від кушугума на Полуторку»):
   // «Від Пісків до Розумівки» — та, що летіла на Піски.
@@ -397,6 +440,10 @@ function replyMarker(state, payload, target, rows, claimed, index = 0, at = mess
     const byRow = pickByRow(fits, target);
     if (byRow) return byRow;
   }
+  // Батьківський пост — шахед і реактивний: рядок про реактивний — рівно одна ціль цього типу, без вагань
+  const sameType = found.filter((m) => m.kind === kind && !typeClash(m, target));
+  const parentKinds = new Set(recallableMarkers(state).filter((m) => (m.messages || []).includes(ref)).map((m) => m.kind));
+  if (sameType.length === 1 && parentKinds.size >= 2 && parentKinds.has(kind)) return sameType[0];
   // Відповідь на зведення з кількома цілями («1х на Гірськ, 2х на Брянщині») — не знаємо, про яку мова.
   if (parentIsSummary(payload)) return null;
   if (fits.length === 1) return fits[0];
@@ -1798,7 +1845,7 @@ export function processIngest(inputState, payload, now = Date.now()) {
         continue;
       }
       revive(marker, at);
-      upgradeType(marker, target);
+      upgradeType(marker, target, payload);
       // Зведення («Наразі в області: 🔻Реактивний на Шевченкове») повторює пункт, який ціль уже пройшла, хоча гілка після того
       // написала новий («далі на Балаклію») — курс не повертаємо назад (11.12/12.12, monitor1654)
       if (destination && regionSummary(payload) && (marker.pastDests || []).some((p) => haversineKm(p, destination) < 1.5)) {

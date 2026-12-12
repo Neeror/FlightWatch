@@ -7,7 +7,7 @@ import { createState, processIngest, processAlarm, positionAt, haversineKm } fro
 import { mergeSiblingCourses } from '../resolve-targets.mjs';
 
 const T = Date.parse('2026-12-11T21:04:00Z');
-const D = 'Дніпропетровська область', K = 'Харківська область';
+const D = 'Дніпропетровська область', K = 'Харківська область', Z = 'Запорізька область';
 const live = (state) => Object.values(state.markers).filter((m) => m.status !== 'deleted');
 const mapJet = (lat, lon, course, region = D) => ({ type: 'Реактивний БпЛА', mode: 'over', count: 1, region, coordinates: { lat, lon },
   position_source: 'map', position_error_km: 9, course_deg: course });
@@ -423,4 +423,46 @@ test('гілка «На Краснопілля», за 20 с окремий по
   ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 3, region: D, text: 'Реактивний Краснопілля/Шевчік/Тополя/ЮМЗ🔴',
     ai: { targets: [{ type: JT, mode: 'over', count: 1, region: D, location_name: 'Краснопілля', coordinates: { lat: 48.418, lon: 34.875 } }] } }, T + 80_000));
   assert.equal(live(state).length, 1);
+});
+
+test('«Шахед на Марганець з ТОТ + реактивний з ТОТ на Марганець» → «Перший на Новопокровку Другий на Марганець» — дві ті самі цілі, без третьої', () => {
+  let { state } = processIngest(createState(), { channelId: 'Radar_Dnipra', id: 1, region: D, text: 'Шахед на Марганець з ТОТ + реактивний з ТОТ на Марганець',
+    ai: { targets: [course('Ударний БпЛА', D, 'Марганець', 47.648, 34.616), course(JT, D, 'Марганець', 47.648, 34.616)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 2, replyTo: 1, region: D, text: 'Перший на Новопокровку Другий на Марганець',
+    ai: { targets: [course('Ударний БпЛА', D, 'Новопокровка', 48.12, 34.10), course(JT, D, 'Марганець', 47.648, 34.616)] } }, T + 60_000));
+  assert.equal(live(state).length, 2);
+});
+
+test('«Перший на Софіївку Другий на Марганець Все ж обидва реактивні» — рядки за порядком, шахед стає реактивним, третьої цілі немає', () => {
+  let { state } = processIngest(createState(), { channelId: 'Radar_Dnipra', id: 1, region: D, text: 'Шахед на Марганець з ТОТ + реактивний з ТОТ на Марганець',
+    ai: { targets: [course('Ударний БпЛА', D, 'Марганець', 47.648, 34.616), course(JT, D, 'Марганець', 47.648, 34.616)] } }, T);
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 2, replyTo: 1, region: D, text: 'Перший на Новопокровку Другий на Марганець',
+    ai: { targets: [course('Ударний БпЛА', D, 'Новопокровка', 48.12, 34.10), course(JT, D, 'Марганець', 47.648, 34.616)] } }, T + 60_000));
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 3, replyTo: 2, region: D, text: 'Перший на Софіївку Другий на Марганець Все ж обидва реактивні',
+    ai: { targets: [course(JT, D, 'Софіївка', 48.07, 33.88), course(JT, D, 'Марганець', 47.648, 34.616)] } }, T + 180_000));
+  assert.equal(live(state).length, 2);
+  assert.equal(live(state).filter((m) => m.kind === 'jet').length, 2);
+});
+
+test('зведення «Загалом 1 на Михайлівку 1 руслом на Енергодар 1 від Томаківки» → відповідь «Другий бере на Біленьке» — ціль 2-го рядка, не нова', () => {
+  let { state } = processIngest(createState(), { channelId: 'eyes_everywhere_ua', id: 1, region: Z, text: 'Загалом 1 на ТОТ курс Михайлівка 1 Руслом на Енергодар 1 від Томаківки в глиб Дніпропетровщини',
+    ai: { targets: [
+      { type: JT, mode: 'over', count: 1, region: Z, location_name: 'Василівка', coordinates: { lat: 47.44, lon: 35.27 }, target_point: 'Михайлівка', destination_coordinates: { lat: 47.27, lon: 35.22 } },
+      { type: JT, mode: 'over', count: 1, region: Z, location_name: 'Біленьке', coordinates: { lat: 47.60, lon: 35.05 }, target_point: 'Енергодар', destination_coordinates: { lat: 47.50, lon: 34.66 } },
+      { type: JT, mode: 'over', count: 1, region: D, location_name: 'Томаківка', coordinates: { lat: 47.81, lon: 34.75 }, target_point: 'Дніпро', destination_coordinates: { lat: 48.46, lon: 35.05 } },
+    ] } }, T);
+  const before = live(state).length;
+  ({ state } = processIngest(state, { channelId: 'eyes_everywhere_ua', id: 2, replyTo: 1, region: Z, text: 'Другий бере на Біленьке/Вищетарасівку',
+    ai: { targets: [course(JT, Z, 'Біленьке', 47.60, 35.05)] } }, T + 120_000));
+  assert.equal(before, 3);
+  assert.equal(live(state).length, 3);
+});
+
+test('«Останній на Запоріжжя Ще 2х на Запоріжжі» у відповідь на «Перший … Другий на Марганець» — остання ціль гілки, не нова', () => {
+  let { state } = processIngest(createState(), { channelId: 'Radar_Dnipra', id: 1, region: D, text: 'Перший повз Жовті Води на Кіровоградщину Другий на Марганець',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: D, location_name: 'Жовті Води', coordinates: { lat: 48.35, lon: 33.50 } }, course(JT, D, 'Марганець', 47.648, 34.616)] } }, T);
+  assert.equal(live(state).length, 2);
+  ({ state } = processIngest(state, { channelId: 'Radar_Dnipra', id: 2, replyTo: 1, region: D, text: 'Останній на Запоріжжя Ще 2х на Запоріжжі Слідкую',
+    ai: { targets: [course(JT, D, 'Запоріжжя', 47.84, 35.14)] } }, T + 300_000));
+  assert.equal(live(state).length, 2);
 });

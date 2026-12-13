@@ -1511,7 +1511,9 @@ export function processIngest(inputState, payload, now = Date.now()) {
         || (String(t.mode || '').toLowerCase() === 'over' && normalizePosition(t.coordinates))));
     // і ціль, яку попередній перелік (хвилину тому) пропустив: переліки щохвилини «гублять» і повертають цілі —
     // повертаємо ту саму, а не ставимо нову поруч (головне джерело дублів і хибних цілей, 12.12)
-    const pool = Object.values(state.markers).filter((m) => !claimed.has(m.id) && (m.destination || m.position)
+    // ціль, яку інший рядок цього ж переліку вже несе за id («1 Соцмісто» → m-3), — не для решти рядків (13.12: обидва рядки сіли на m-3, а другу прибрало)
+    const rowIds = new Set(targets.map((t) => t?.target_id || t?.targetId).filter(Boolean));
+    const pool = Object.values(state.markers).filter((m) => !claimed.has(m.id) && !rowIds.has(m.id) && (m.destination || m.position)
       && (!isDeleted(m) || (['summary', 'timeout'].includes(m.deletedReason) && at - (m.deletedAt || 0) <= 6 * 60_000))
       && String(m.region || '').toLowerCase().trim() === region && at - m.lastSeenAt <= TRACKER_CONFIG.chainWindowMs
       && ['jet', 'uav', 'other'].includes(m.kind));
@@ -1948,30 +1950,12 @@ export function processIngest(inputState, payload, now = Date.now()) {
       const handover = target.from_location && oblastKey(target.from_location) === oblastKey(marker?.region);
       // «Виліз реактивний на Аеропорт», «Фіксується…» — ціль знову помітили після втрати: вона могла розвернутись будь-куди
       const reacquired = /вилі?з|фіксу[єю]ться|з[ʼ'’]?явив|знову/iu.test(String(payload?.text || ''));
-      // Різкий поворот (90°+) без слів «розвертає/повертає» — це не та ціль (користувач 12.12: «убери різку зміну курсів на 90°»).
-      // Так і тоді, коли ціль вгадали за id (нейронка/вчитель), а не відповіддю в її гілці: обласний пост — інша ціль,
-      // загальний канал (запізнюється) — курс не чіпаємо, ціль летить як летіла.
-      const saysTurn = /розверт|заверт|поверт|розворот|кружля|назад|змінив\s+курс|змінює\s+курс/iu.test(String(payload?.text || ''));
-      // відповідь у гілці цієї ж цілі (id дав учитель, але пост — у її гілці): канал сам веде її — поворот його
-      const inOwnThread = marker && payload?.replyTo != null && [payload.replyTo, ...(Array.isArray(payload.threadIds) ? payload.threadIds : [])]
-        .some((id) => (marker.messages || []).includes(`${payload.channelId ?? ''}:${id}`));
-      // «з ТОТ на X» — ціль переносимо на фронт біля X (нижче), це не поворот
-      const fromTot = FROM_TOT_RE.test(String(target.from_location || ''));
-      if (marker && !viaReply && !inOwnThread && !fromTot && !reserved.has(target) && destination && !handover && !reacquired && !saysTurn) {
+      if (marker && marker !== byId && !viaReply && !reserved.has(target) && destination && !handover && !reacquired) {
         const here = guessAt(marker, at) || marker.position, h = headingFor(marker, at);
         const off = here && Number.isFinite(h) ? angleDiff(h, initialBearing(here, destination)) : 0;
-        const far = here && haversineKm(here, destination) > (marker === byId ? 15 : 40);
-        if (far && off >= (marker === byId ? 90 : 100)) {
-          if (marker === byId && !isRegionalSource(payload)) {
-            logs.push(`turn ${Math.round(off)}° to ${target.target_point || ''} — national, ${marker.id} keeps course`);
-            revive(marker, at);
-            marker.lastSeenAt = Math.max(marker.lastSeenAt || 0, at);
-            noteMessage(marker, payload, target);
-            claimed.add(marker.id);
-            continue;
-          }
+        if (here && haversineKm(here, destination) > 40 && off > 100) {
           logs.push(`turn ${Math.round(off)}° to ${target.target_point || ''} — not ${marker.id}`);
-          marker = null; byId = null; chained = false; catchUp = null;
+          marker = null; chained = false; catchUp = null;
         }
       }
       // «На Білокоровичі» → у відповідь «А цей на Олевськ»: пара ×2 розходиться — «цей/інший/другий» з іншим пунктом

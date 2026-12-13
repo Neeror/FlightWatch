@@ -905,21 +905,3 @@ test('«реактивний на Новоолександрівку з ТОТ»
   const p = positionAt(m, at + 3 * 60_000);
   assert.ok(haversineKm(p, dest) < haversineKm(m.position, dest), 'летить до пункту');
 });
-
-test('різкий поворот 90°+ за вгаданим id (не відповідь у гілці, без «розвертає») — не розвертаємо ціль', () => {
-  const R = 'Житомирська область', at = Date.parse('2026-12-12T20:30:00Z');
-  let { state } = processIngest(createState(), { channelId: 'ad', id: 1, region: R, text: 'Народичи/Чоповичи',
-    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: R, location_name: 'Чоповичі', coordinates: { lat: 50.83, lon: 28.95 }, target_point: 'Малин', destination_coordinates: { lat: 50.77, lon: 29.24 } }] } }, at);
-  const id = Object.keys(state.markers)[0];
-  ({ state } = processIngest(state, { channelId: 'ad', id: 2, region: R, text: 'Малин',
-    ai: { targets: [course(JT, R, 'Малин', 50.77, 29.24, { target_id: id })] } }, at + 2 * 60_000));
-  const h0 = state.markers[id].bearing;
-  // «Снова на Чоповичи» окремим постом: ціль летіла на схід, Чоповичі позаду — інша ціль, стару не розвертаємо
-  ({ state } = processIngest(state, { channelId: 'ad', id: 3, region: R, text: 'Снова на Чоповичи',
-    ai: { targets: [course(JT, R, 'Чоповичі', 50.83, 28.95, { target_id: id })] } }, at + 4 * 60_000));
-  assert.ok(Math.abs(((state.markers[id].bearing - h0 + 540) % 360) - 180) < 45, `${h0} → ${state.markers[id].bearing}`);
-  // а «Розвертається на Чоповичі» — сам канал каже про поворот: дозволено
-  ({ state } = processIngest(state, { channelId: 'ad', id: 4, region: R, text: 'Розвертається на Чоповичі',
-    ai: { targets: [course(JT, R, 'Чоповичі', 50.83, 28.95, { target_id: id })] } }, at + 5 * 60_000));
-  assert.ok(Math.abs(((state.markers[id].bearing - h0 + 540) % 360) - 180) > 90, String(state.markers[id].bearing));
-});

@@ -70,3 +70,41 @@ export function corridorBearing(p, inBearing, { maxKm = 15 } = {}) {
   }
   return best ? best.brg : null;
 }
+
+/**
+ * Те саме, що corridorBearing, але повертає точки коридору наперед (до aheadKm сумарно): ціль, про яку канал більше не пише,
+ * летить звичним коридором далі (користувач 13.12: «ці 2 з Чернігівщини далі полетять в ЧЗВ»), а не по прямій.
+ */
+export function corridorAhead(p, inBearing, { maxKm = 15, aheadKm = 70 } = {}) {
+  if (!p || !Number.isFinite(inBearing)) return [];
+  let best = null;
+  for (const c of CORRIDORS) {
+    for (let i = 0; i + 1 < c.points.length; i += 1) {
+      const a = c.points[i], b = c.points[i + 1];
+      let near = Infinity, t0 = 0;
+      for (let k = 0; k <= 20; k += 1) {
+        const q = { lat: a.lat + (b.lat - a.lat) * k / 20, lon: a.lon + (b.lon - a.lon) * k / 20 };
+        const dd = km(q, p);
+        if (dd < near) { near = dd; t0 = k / 20; }
+      }
+      if (near > maxKm) continue;
+      const nextIdx = t0 > 0.9 && c.points[i + 2] ? i + 2 : i + 1;
+      if (diff(bearing(p, c.points[nextIdx]), inBearing) > 70) continue;
+      if (!best || near < best.near) best = { near, c, nextIdx };
+    }
+  }
+  if (!best) return [];
+  const out = [];
+  let from = p, left = aheadKm;
+  for (let j = best.nextIdx; j < best.c.points.length && left > 0; j += 1) {
+    const q = best.c.points[j], dd = km(from, q);
+    if (dd >= left) {
+      const t = left / dd;
+      out.push({ lat: from.lat + (q.lat - from.lat) * t, lon: from.lon + (q.lon - from.lon) * t });
+      break;
+    }
+    out.push({ lat: q.lat, lon: q.lon });
+    left -= dd; from = q;
+  }
+  return out;
+}

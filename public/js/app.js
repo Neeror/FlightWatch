@@ -1036,7 +1036,7 @@ function loop(now){
       // і без розвороту назад (раніше маркер повз далі на 30% швидкості, а за 40 км розвертався до точки)
       // кружляє (кругова стрілка на карті, «кружляє над Запоріжжям»): коло ~4 км навколо точки, доки не прийде новий курс
       const loiter=Boolean(tg.marker&&tg.marker.loiter&&!tg.lost);
-      if(loiter){const R=4,ang=(serverNow()/3600000*Math.max(150,tg.sp||300)/R*180/Math.PI)%360;pt=destPoint(anchor,ang,R);course=(ang+90)%360;}
+      if(loiter){const R=4,ang=(serverNow()/3600000*Math.min(250,Math.max(100,tg.sp||200))/R*180/Math.PI)%360;pt=destPoint(anchor,ang,R);course=(ang+90)%360;}
       const parked=!loiter&&travelled>0&&haversineKm(pt,axisAt(travelled+0.5).pt)<0.05;
       const flying=loiter||(travelled>0&&!parked);
       const sNow=serverNow();

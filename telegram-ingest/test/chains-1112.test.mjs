@@ -905,3 +905,41 @@ test('«реактивний на Новоолександрівку з ТОТ»
   const p = positionAt(m, at + 3 * 60_000);
   assert.ok(haversineKm(p, dest) < haversineKm(m.position, dest), 'летить до пункту');
 });
+
+test('над містом (міський канал веде по районах) реактивний не летить 500 км/год — ≤ 250', () => {
+  const Zc = 'Запорізька область';
+  let { state } = processIngest(createState(), { channelId: 'eyes', id: 1, region: Zc, text: 'Реактив на Заводи',
+    ai: { targets: [course(JT, Zc, 'Запоріжжя, Заводський', 47.87, 35.09)] } }, T);
+  const m = live(state)[0];
+  assert.ok(m.speedKmh <= 250, `швидкість над містом ${m.speedKmh}`);
+  ({ state } = processIngest(state, { channelId: 'eyes', id: 2, region: Zc, text: 'На ГЕС', replyTo: 1,
+    ai: { targets: [course(JT, Zc, 'Запоріжжя, ДніпроГЕС', 47.87, 35.08, { location_name: 'Запоріжжя, Заводський', location_coordinates: { lat: 47.87, lon: 35.09 } })] } }, T + 60_000));
+  for (const x of live(state)) assert.ok(x.speedKmh <= 250, `швидкість над містом ${x.speedKmh}`);
+});
+
+test('реактивний без моделі стартує з 350 і за кілька пунктів підлаштовується під справжню швидкість', () => {
+  const Ch = 'Чернігівська область';
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 1, region: Ch, text: 'Реактивний на Сеньківку',
+    ai: { targets: [course(JT, Ch, 'Сеньківка', 52.2, 32.1)] } }, T);
+  assert.equal(live(state)[0].speedKmh, 350);
+  // справжні пункти ~200 км/год: 10 км за 3 хв
+  const pts = [[52.20, 32.10], [52.17, 31.98], [52.14, 31.86], [52.11, 31.74]];
+  pts.forEach(([lat, lon], i) => {
+    ({ state } = processIngest(state, { channelId: 'rc', id: 2 + i, region: Ch, text: 'далі', replyTo: 1 + i,
+      ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Ch, location_name: `П${i}`, coordinates: { lat, lon } }] } }, T + (i + 1) * 3 * 60_000));
+  });
+  const sp = live(state)[0].speedKmh;
+  assert.ok(sp < 300, `після кількох пунктів швидкість ближче до справжньої (${sp})`);
+});
+
+test('типовий маршрут: після Славутича канал мовчить — реактивний летить коридором на ЧЗВ, а не по прямій', () => {
+  const Ch = 'Чернігівська область', T2 = Date.parse('2026-12-13T17:20:00Z');
+  let { state } = processIngest(createState(), { channelId: 'rc', id: 1, region: Ch, text: 'Реактивний над Шуманами',
+    ai: { targets: [{ type: JT, mode: 'over', count: 1, region: Ch, location_name: 'Шумани', coordinates: { lat: 51.656, lon: 30.861 } }] } }, T2);
+  ({ state } = processIngest(state, { channelId: 'rc', id: 2, region: Ch, replyTo: 1, text: 'Далі на Славутич',
+    ai: { targets: [course(JT, Ch, 'Славутич', 51.522, 30.747)] } }, T2 + 3 * 60_000));
+  const m = live(state)[0];
+  const p = positionAt(m, T2 + 13 * 60_000);
+  // Прип'ять 51.40, 30.06: ціль за 8 хв після Славутича вже на захід від нього, біля ЧЗВ, а не на південний захід
+  assert.ok(p.lon < 30.3 && p.lat > 51.35, `після Славутича — на ЧЗВ (${p.lat.toFixed(2)}, ${p.lon.toFixed(2)})`);
+});

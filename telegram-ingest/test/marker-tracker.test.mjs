@@ -412,10 +412,10 @@ test('невідома ціль зливається з відомою і бер
 test('«Реактивний» уточнений як Герань-5К5 (карта, Філін) — тип моделі, швидкість з повідомлень', () => {
   let result = processIngest(createState(), post(1, [{ type: 'Реактивний БпЛА', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм' }]), T);
   const id = Object.keys(result.state.markers)[0];
-  assert.equal(result.state.markers[id].speedKmh, 550);
+  assert.equal(result.state.markers[id].speedKmh, 350);
   result = processIngest(result.state, post(2, [{ type: 'Реактивний БпЛА «Герань-5К5»', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм', target_id: id }]), T + 60_000);
   assert.match(result.state.markers[id].type, /5К5/);
-  assert.equal(result.state.markers[id].speedKmh, 550, 'модель з карти швидкість не задає');
+  assert.equal(result.state.markers[id].speedKmh, 350, 'модель з карти швидкість не задає');
   result = processIngest(result.state, post(3, [{ type: 'Реактивний БпЛА', mode: 'course', destination_coordinates: { lat: 49.21, lon: 37.26 }, target_point: 'Ізюм', target_id: id }]), T + 120_000);
   assert.match(result.state.markers[id].type, /5К5/, 'загальна назва не стирає модель');
 });

@@ -354,8 +354,15 @@ let pollBackoffUntil = 0;
 
 async function pollChannel(entity, init = false) {
   const id = entity.id.toString();
-  const messages = await client.getMessages(entity, { limit: POLL_LIMIT });
+  let messages = await client.getMessages(entity, { limit: POLL_LIMIT });
   const st = pollState.get(id) || { lastId: 0, edits: new Map() };
+  // за 30 с канал (Запоріжжя під час атаки) може написати більше за POLL_LIMIT — добираємо все після lastId, нічого не губимо
+  const oldest = Math.min(...[...messages].filter(Boolean).map((m) => m.id));
+  if (!init && st.lastId && messages.length >= POLL_LIMIT && oldest > st.lastId + 1) {
+    const more = await client.getMessages(entity, { limit: 60, minId: st.lastId });
+    const have = new Set([...messages].filter(Boolean).map((m) => m.id));
+    messages = [...messages, ...[...more].filter((m) => m && !have.has(m.id))];
+  }
   const ordered = [...messages].filter(Boolean).sort((a, b) => a.id - b.id);
   let fresh = 0;
   for (const message of ordered) {

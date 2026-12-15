@@ -56,7 +56,7 @@ export const SPEED_PROFILE = Object.freeze({
   other: Object.freeze([100, 400]),
 });
 const DEFAULT_SPEED = Object.freeze({
-  shahed: 140, jetuav: 550, geran5: 550, geran5k5: 700, recon: 130, molnia: 140, fpv: 105,
+  shahed: 140, jetuav: 350, geran5: 500, geran5k5: 700, recon: 130, molnia: 140, fpv: 105,
   x101: 780, band: 560, ball: 2_600, kab: 650, other: 180,
 });
 
@@ -273,13 +273,22 @@ function typeClash(marker, target) {
   if (!target || kindOf(target) === 'other' || marker.kind === 'other') return false;
   return shortType(marker) !== shortType(target);
 }
+// Ціль над містом (міський канал веде по районах: «Заводи → ГЕС → Бородок») кружляє — це не 500 км/год (користувач 13.12)
+const CITY_MAX_KMH = 250, CITY_DEFAULT_KMH = 200;
+function inCity(v) {
+  return /,/.test(String(v?.destination?.label || v?.target_point || v?.targetPoint || ''));
+}
 function clampSpeed(marker, value) {
-  const [min, max] = profileFor(marker);
+  const [min, prof] = profileFor(marker);
+  const max = inCity(marker) ? Math.min(prof, CITY_MAX_KMH) : prof;
   // Нижня межа — чверть крейсерської: реактивний, що кружляє над районом, повзе 100 км/год, а не 400.
   // і не вище 100 км/год: будь-який БпЛА може повзти 100 (5К5 теж)
   return Math.round(Math.min(max, Math.max(Math.min(100, Math.max(40, min * 0.25)), value)));
 }
-function defaultSpeed(marker) { return DEFAULT_SPEED[speedKey(marker)] ?? DEFAULT_SPEED.other; }
+function defaultSpeed(marker) {
+  const base = DEFAULT_SPEED[speedKey(marker)] ?? DEFAULT_SPEED.other;
+  return inCity(marker) ? Math.min(base, CITY_DEFAULT_KMH) : base;
+}
 
 function event(type, marker) { return { type, marker: structuredClone(marker) }; }
 
@@ -713,7 +722,7 @@ export const NORTH_BORDER = Object.freeze([
 ]);
 const BORDER_START_KM = 120;
 /** Лінія фронту — та сама, що на мапі (public/data/front-line.js, [lon, lat]). */
-import { corridorBearing } from './default-routes.mjs';
+import { corridorAhead } from './default-routes.mjs';
 import { FRONT_LINE as FRONT_LINE_LONLAT } from '../public/data/front-line.js';
 const FRONT_LINE = FRONT_LINE_LONLAT.map(([lon, lat]) => ({ lat, lon }));
 /** Найближча точка ламаної. */
@@ -1081,7 +1090,7 @@ function courseSuccessor(state, payload, target, destination, at, claimed) {
   return best;
 }
 
-function blendSpeed(marker, measured) {
+function blendSpeed(marker, measured, w = 0.5) {
   if (!Number.isFinite(measured)) return marker.speedKmh;
   // Швидкості орієнтовні: канали пишуть із запізненням, тож «виміряна» з двох повідомлень гуляє вдвічі.
   // Тримаємо біля типової для моделі (±25%) і зсуваємо потроху.
@@ -1089,8 +1098,9 @@ function blendSpeed(marker, measured) {
   const [lo, hi] = profileFor(marker);
   // будь-який БпЛА може йти й 100 км/год (кружляє, зустрічний вітер, обходить ППО) — нижня межа не вище 100
   const m = Math.min(hi, Math.max(Math.min(lo, 100), measured));
-  // нове вимірювання важить 40%: одне запізніле повідомлення не розганяє ціль
-  return (marker.speedKmh || base) * 0.6 + m * 0.4;
+  // вимірювання важить 50% (загальні канали — 25%): стартова швидкість лише здогад, але одне запізніле повідомлення не розганяє ціль
+  // (13.12: реактивні з 550 майже ніколи не падали нижче 400)
+  return (marker.speedKmh || base) * (1 - w) + m * w;
 }
 
 /** Зсув між фіксами менший за їх сумарну похибку (точки з карти ±10–20 км) — це шум, не рух. */
@@ -1196,8 +1206,8 @@ function futurePath(marker, { steer = true } = {}) {
   if (steer && !marker.loiter && !cityPart && marker.kind !== 'missile' && marker.kind !== 'kab' && !['fpv', 'molnia'].includes(shortType(marker))) {
     const last = path.at(-1), prev = path.length > 1 ? path.at(-2) : normalizePosition(marker.position);
     if (prev && haversineKm(prev, last) > 2) {
-      const brg = corridorBearing(last, initialBearing(prev, last));
-      if (Number.isFinite(brg)) path.push(destinationPoint(last, brg, 1));
+      // далі звичним коридором до ~70 км (ЧЗВ після Славутича), точки позначені steer — це здогад, не пункти каналу
+      for (const q of corridorAhead(last, initialBearing(prev, last))) path.push({ ...q, steer: true });
     }
   }
   return path;
@@ -1284,7 +1294,7 @@ function walk(marker, elapsedKm) {
     if (left <= km) return { pos: destinationPoint(from, legBearing, left), bearing: legBearing, remaining: path.slice(i), overLeft: null };
     left -= km;
     // на точці повороту курс — уздовж відрізка, яким ціль долетіла; огризок < 3 км (ціль уже майже там) напрямку не задає
-    if (km >= 3 || !Number.isFinite(marker.bearing)) bearing = (initialBearing(point, from) + 180) % 360;
+    if (km >= 3 || point.steer || !Number.isFinite(marker.bearing)) bearing = (initialBearing(point, from) + 180) % 360;
     from = point;
   }
   // Ракета чи КАБ на точці призначення — ціль удару: далі не летить. Район чи об'єкт міста («на Хортицький») — теж.
@@ -1320,7 +1330,8 @@ function headingFor(marker, now = null) {
     const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
     return walk(marker, elapsedKm).bearing;
   }
-  if (marker.destination) {
+  // пункт уже пройдено (holdDest) — ціль тримає свій курс, а не дивиться назад на пройдений пункт (самовільний розворот без даних, 13.12)
+  if (marker.destination && !(marker.holdDest && Number.isFinite(marker.bearing))) {
     const dest = normalizePosition(marker.destination);
     if (dest && marker.position && haversineKm(marker.position, dest) > 0.05) return initialBearing(marker.position, dest);
   }
@@ -1415,6 +1426,8 @@ function ensureMarker(state, payload, target, position, now, id) {
     channelId: payload.channelId ?? null,
     channel: payload.chat || null,
     createdAt: now,
+    // «… з Кіровоградщини» — звідки прилетіла (область); для ланцюжка через межу областей
+    fromRegion: /област|щин/i.test(String(target?.from_location || '')) ? String(target.from_location) : null,
     lastSeenAt: now,
     updatedAt: now,
     t0: now,
@@ -2122,7 +2135,8 @@ export function processIngest(inputState, payload, now = Date.now()) {
           const measured = haversineKm(marker.prevDest, oldDest) / hours;
           const [lo, hi] = profileFor(marker);
           if (measured >= Math.max(30, lo * 0.15) && measured <= hi * 1.5) {
-            marker.cruiseKmh = clampSpeed(marker, blendSpeed({ ...marker, speedKmh: marker.cruiseKmh || marker.speedKmh }, measured));
+            // загальні канали пишуть зведеннями із запізненням — час між їхніми ланками шумний, важить менше
+            marker.cruiseKmh = clampSpeed(marker, blendSpeed({ ...marker, speedKmh: marker.cruiseKmh || marker.speedKmh }, measured, isRegionalSource(payload) ? 0.5 : 0.25));
             marker.speedMeasured = true;
           }
         }
@@ -2480,10 +2494,18 @@ export function processIngest(inputState, payload, now = Date.now()) {
     const fp = positionAt(fresh, at) || fresh.position;
     for (const old of liveMarkers(state)) {
       // стара ціль без пункту або вже за своїм пунктом (летить далі невідомо куди)
-      if (old === fresh || !kindFits(old.kind, fresh.kind) || (old.destination && futurePathFrom(old, at).length) || shortType(old) !== shortType(fresh)) continue;
+      if (old === fresh || !kindFits(old.kind, fresh.kind) || shortType(old) !== shortType(fresh)) continue;
+      // стара ще не долетіла до свого пункту — годиться, лише якщо вже майже там (≤ 20 км) і нова зʼявилась на здогад від кордону:
+      // швидкість без вимірів — здогад (350), справжній реактивний міг уже пройти пункт (13.12)
+      if (old.destination && futurePathFrom(old, at).length) {
+        const od = normalizePosition(old.destination), op0 = positionAt(old, at) || old.position;
+        if (!(fresh.approx || fresh.estimated) || old.speedMeasured || !od || !op0 || haversineKm(op0, od) > 20) continue;
+      }
       if (at - (old.lastSeenAt || 0) < 5 * 60_000 || (old.createdAt || 0) >= (fresh.createdAt || 0)) continue;
       // відщеплена від групи частина й решта групи — різні цілі; інша кількість — теж
       if (fresh.splitOf === old.id || old.splitOf === fresh.id || (old.count || 1) !== (fresh.count || 1)) continue;
+      // канал сказав, з якої області нова («на Кременчук з Кіровоградщини») — стара з іншої області це не вона
+      if (fresh.fromRegion && old.region && oblastKey(fresh.fromRegion) !== oblastKey(old.region)) continue;
       const op = positionAt(old, at) || old.position;
       if (!op || !fp || !Number.isFinite(old.bearing)) continue;
       const d = haversineKm(op, fp);
@@ -2637,9 +2659,10 @@ function overLeftAt(marker, now) {
   return w.overLeft == null ? null : Math.round(w.overLeft * 10) / 10;
 }
 function futurePathFrom(marker, now) {
-  if (marker.estimated || !marker.position || !marker.t0 || !marker.speedKmh) return futurePath(marker);
+  if (marker.estimated || !marker.position || !marker.t0 || !marker.speedKmh) return futurePath(marker).filter((p) => !p.steer);
   const elapsedKm = Math.max(0, (now - marker.t0) / 3_600_000) * marker.speedKmh;
-  return walk(marker, elapsedKm).remaining.map((p) => ({ lat: p.lat, lon: p.lon }));
+  // коридор наперед — здогад, не пункт: ціль, що пройшла останній названий пункт, «вже за ним»
+  return walk(marker, elapsedKm).remaining.filter((p) => !p.steer).map((p) => ({ lat: p.lat, lon: p.lon }));
 }
 
 export function serializeMarkers(state, now = Date.now()) {

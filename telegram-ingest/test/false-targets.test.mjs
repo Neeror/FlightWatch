@@ -462,7 +462,7 @@ test('Jet speeds: Герань-5К5 defaults faster than a plain jet', () => {
   const D = 'Дніпропетровська область';
   let { state } = processIngest(createState(), { channelId: 'a', id: 1, region: D, text: 'Реактивний на Павлоград', ai: { targets: [jt(D, PAVLOHRAD)] } }, T);
   let { state: s2 } = processIngest(createState(), { channelId: 'a', id: 1, region: D, text: 'Герань-5К5 на Павлоград', ai: { targets: [{ ...jt(D, PAVLOHRAD), type: 'Реактивний БпЛА «Герань-5К5»' }] } }, T);
-  assert.equal(live(state)[0].speedKmh, 550);
+  assert.equal(live(state)[0].speedKmh, 350);
   assert.equal(live(s2)[0].speedKmh, 700);
 });
 

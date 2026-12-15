@@ -191,7 +191,8 @@ function markerTarget(marker){
   const dest=marker.destination||null;
   const bearing=Number.isFinite(marker.bearing)?marker.bearing:Number.isFinite(marker.iconBearing)?marker.iconBearing:0;
   // Без курсу й без шляху ціль стоїть на останній точці — не женемо її на північ.
-  const still=!Number.isFinite(marker.bearing)&&!(Array.isArray(marker.path)&&marker.path.length)&&!dest;
+  // кружляє ("→Миколаїв/р-н (кружляє)") — курсу немає, але ціль не стоїть: крутиться над місцем (15.12)
+  const still=!marker.loiter&&!Number.isFinite(marker.bearing)&&!(Array.isArray(marker.path)&&marker.path.length)&&!dest;
   return { real:true, still, markerId:marker.id, marker, markerType:marker.type, t,
     count:Math.max(1,Number(marker.count)||1), lost:marker.status==='lost', estimated:Boolean(marker.estimated), approx:Boolean(marker.approx),
     lo:pos.lon, la:pos.lat, anchorLo:pos.lon, anchorLa:pos.lat, anchorAt:at,
@@ -222,7 +223,7 @@ function syncMarkerTarget(marker){
     existing.dest=dest&&Number.isFinite(dest.lat)&&Number.isFinite(dest.lon)?{lat:dest.lat,lon:dest.lon,label:dest.label||null}:null;
     existing.path=markerPath(marker,existing.dest);
     existing.route=((marker.route||marker.history)||[]).filter(p=>p&&Number.isFinite(p.lat)&&Number.isFinite(p.lon));
-    existing.still=!Number.isFinite(marker.bearing)&&!existing.path.length&&!existing.dest;
+    existing.still=!marker.loiter&&!Number.isFinite(marker.bearing)&&!existing.path.length&&!existing.dest;
     existing.hd=bearing; existing.sp=Number.isFinite(marker.speedKmh)?marker.speedKmh:existing.sp;
     return existing;
   }

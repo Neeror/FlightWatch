@@ -276,7 +276,10 @@ function typeClash(marker, target) {
 // Ціль над містом (міський канал веде по районах: «Заводи → ГЕС → Бородок») кружляє — це не 500 км/год (користувач 13.12)
 const CITY_MAX_KMH = 250, CITY_DEFAULT_KMH = 200;
 function inCity(v) {
-  return /,/.test(String(v?.destination?.label || v?.target_point || v?.targetPoint || ''));
+  if (!/,/.test(String(v?.destination?.label || v?.target_point || v?.targetPoint || ''))) return false;
+  // ще летить до міста (15.12: m-12 за 15 км від Запоріжжя повзла 250 і відстала) — звичайна швидкість
+  const d = v?.destination && Number.isFinite(v.destination.lat) ? v.destination : null;
+  return !(d && v.position && haversineKm(v.position, d) > 15);
 }
 function clampSpeed(marker, value) {
   const [min, prof] = profileFor(marker);
@@ -774,7 +777,9 @@ function nearestBorderPoint(p, score = (q) => haversineKm(q, p)) {
 }
 /** Нова ціль «курсом на X» біля кордону з РФ: заходить від кордону, а не з'являється за 35 км до X. */
 export function borderStart(destination, from = null) {
-  const q = from ? nearestBorderPoint(destination, (p) => haversineKm(p, from) + haversineKm(p, destination)) : nearestBorderPoint(destination);
+  // «з Брянщини на Сновськ»: заходить найкоротшим шляхом до пункту — центр сусідньої області лише трохи зсуває точку входу
+  // (15.12: з центру Брянщини виходило «від Семенівки», а ціль зайшла біля Городні)
+  const q = from ? nearestBorderPoint(destination, (p) => haversineKm(p, destination) + 0.3 * haversineKm(p, from)) : nearestBorderPoint(destination);
   if (!q) return null;
   const km = haversineKm(q, destination);
   // Ближче фронт (Луганщина, Донеччина, південь) — заходить звідти, не з північного кордону.
@@ -2021,7 +2026,10 @@ export function processIngest(inputState, payload, now = Date.now()) {
         // район чи об'єкт міста («новий шахед на Дніпровський р-н») — ціль уже на підльоті до міста, за кілька км
         const cityPart = /,/.test(String(target.target_point || target.targetPoint || ''));
         const tot = FROM_TOT_RE.test(String(target.from_location || '')) ? totEntry(destination) : null;
-        const start = launch || tot || (!shortRange && !cityPart && border) || approachPoint(destination, course, shortRange ? 12 : cityPart ? 6 : APPROACH_KM);
+        // пункт біля фронту, звідки — не сказано (Ізюм, 15.12: летів з Луганщини, а не з півночі): заходить від найближчої точки фронту
+        const nearFront = !launch && !tot && !target.from_location && !shortRange && !cityPart && !Number.isFinite(course) ? nearestOnLine(FRONT_LINE, destination) : null;
+        const frontEntry = nearFront && nearFront.km > 3 && nearFront.km <= 70 && !(border && haversineKm(border, destination) + 5 < nearFront.km) ? nearFront.point : null;
+        const start = launch || tot || frontEntry || (!shortRange && !cityPart && border) || approachPoint(destination, course, shortRange ? 12 : cityPart ? 6 : APPROACH_KM);
         const entering = freshEntry(state, payload, target, at);
         if (entering) logs.push(`fresh entry from abroad: ${source}`);
         if (border && !saysNew(payload, target) && !entering) {

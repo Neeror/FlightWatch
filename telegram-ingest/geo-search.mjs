@@ -216,7 +216,8 @@ export async function resolvePlace(name, { region = null, near = null, district 
     const own = haversine(near, local.coordinates);
     const best = namesakesOf(String(name).replace(/\s*\(.*$/, '').trim(), region)
       .map((p) => ({ p, d: haversine(near, p) })).sort((a, b) => a.d - b.d)[0];
-    if (best && best.d <= 60 && best.d + 25 < own) {
+    // 15.12: Осьмаки за 29 км проти 43 — помітно ближча (на 10 км і на чверть), ніж довідникова
+    if (best && best.d <= 60 && best.d + 10 < own && best.d <= own * 0.75) {
       return { ok: true, entry: { name: best.p.name, coords: [best.p.lat, best.p.lon], region, source: 'osm' }, coordinates: { lat: best.p.lat, lon: best.p.lon }, matchedName: best.p.name, method: 'nearest-osm-namesake' };
     }
   }

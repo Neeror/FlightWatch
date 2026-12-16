@@ -73,8 +73,7 @@ const TYPES=[
   {id:'x101',cat:'РАКЕТИ',n:'Крилата ракета',f:'x-101.svg',c:'#00c9cc',role:'msl',sp:[720,890],alt:[50,300],nose:0},
   {id:'kalibr',cat:'РАКЕТИ',n:'Калібр',f:'Kalibr.svg',c:'#ff3d7f',role:'msl',sp:[750,900],alt:[50,200],nose:45},
   {id:'iskk',cat:'РАКЕТИ',n:'Іскандер-К',f:'Iskander-K.svg',c:'#2bb39a',role:'msl',sp:[750,900],alt:[50,300],nose:45},
-  /* іконку Філіна користувач дасть пізніше — поки силует Х-101 */
-  {id:'filin',cat:'РАКЕТИ',n:'Філін',f:'x-101.svg',c:'#00c9cc',role:'msl',sp:[650,900],alt:[50,300],nose:0},
+  {id:'filin',cat:'РАКЕТИ',n:'Ракета «Філін»',f:'Filin.svg',c:'#e02020',role:'msl',sp:[520,620],alt:[100,500],nose:45},
   {id:'band',cat:'РАКЕТИ',n:'Ракета «Бандероль»',f:'Banderolsayt.svg',c:'#e02020',role:'msl',sp:[520,620],alt:[100,500],nose:45},
   {id:'ball',cat:'РАКЕТИ',n:'Балістика',f:'Iskander.svg',c:'#6b6b3a',role:'msl',sp:[2400,3800],alt:[9000,45000],nose:45},
   {id:'kab',cat:'ІНШЕ',n:'КАБ',f:'KAB.svg',c:'#5d6b48',role:'kab',sp:[600,800],alt:[1500,6000],nose:135},

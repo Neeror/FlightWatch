@@ -53,7 +53,7 @@ export const SPEED_PROFILE = Object.freeze({
   x101: Object.freeze([650, 1000]),
   kalibr: Object.freeze([650, 900]),
   iskk: Object.freeze([800, 950]),
-  filin: Object.freeze([650, 1000]), // швидкість Філіна ще не дана — як Х-101
+  filin: Object.freeze([450, 750]), // 16.12: як у Бандеролі
   band: Object.freeze([450, 750]),
   ball: Object.freeze([1800, 4_000]),
   kab: Object.freeze([450, 900]),
@@ -61,7 +61,7 @@ export const SPEED_PROFILE = Object.freeze({
 });
 const DEFAULT_SPEED = Object.freeze({
   shahed: 140, jetuav: 350, geran5: 500, geran5k5: 700, recon: 130, molnia: 140, fpv: 105,
-  x101: 700, kalibr: 750, iskk: 880, filin: 700, band: 560, ball: 2_600, kab: 650, other: 180,
+  x101: 700, kalibr: 750, iskk: 880, filin: 560, band: 560, ball: 2_600, kab: 650, other: 180,
 });
 
 const EARTH_KM = 6371;

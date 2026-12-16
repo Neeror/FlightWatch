@@ -49,7 +49,11 @@ export const SPEED_PROFILE = Object.freeze({
   recon: Object.freeze([90, 180]),
   molnia: Object.freeze([100, 180]),
   fpv: Object.freeze([70, 150]),
-  x101: Object.freeze([650, 950]),
+  // 16.12 від користувача: Х-101 крейсерська 680–720, макс до 1000; Калібр 650–900; Іскандер-К 830–936
+  x101: Object.freeze([650, 1000]),
+  kalibr: Object.freeze([650, 900]),
+  iskk: Object.freeze([800, 950]),
+  filin: Object.freeze([650, 1000]), // швидкість Філіна ще не дана — як Х-101
   band: Object.freeze([450, 750]),
   ball: Object.freeze([1800, 4_000]),
   kab: Object.freeze([450, 900]),
@@ -57,7 +61,7 @@ export const SPEED_PROFILE = Object.freeze({
 });
 const DEFAULT_SPEED = Object.freeze({
   shahed: 140, jetuav: 350, geran5: 500, geran5k5: 700, recon: 130, molnia: 140, fpv: 105,
-  x101: 780, band: 560, ball: 2_600, kab: 650, other: 180,
+  x101: 700, kalibr: 750, iskk: 880, filin: 700, band: 560, ball: 2_600, kab: 650, other: 180,
 });
 
 const EARTH_KM = 6371;
@@ -114,6 +118,8 @@ export function typeKey(target) {
   if (/реактив|jet|(герань|geran)[-\s]?[345]|5\s?[кk]\s?5/.test(s)) return 'jetuav';
   if (/розвід|recon|орлан|zala|supercam|мерлін|merlin|лел[еє]к/.test(s)) return 'recon';
   if (/бандерол|banderol|с[- ]?8000/.test(s)) return 'band';
+  // Іскандер-К — крилата (з суші), не балістика; Філін — крилата ракета (користувач 16.12)
+  if (/(іскандер|искандер|iskander)[-\s]?[кk](?![а-яіїєa-z])|філін|filin/.test(s)) return 'x101';
   if (/баліст|баллист|іскандер|искандер|кинжал|кінжал|циркон|кн-?2[34]/.test(s)) return 'ball';
   if (/каб|kab|авіабомб|фаб|умпк/.test(s)) return 'kab';
   if (/х[- ]?101|kh[- ]?101|х[- ]?555|х[- ]?55\b|калібр|kalibr|крилат|крилата|ракет|missile/.test(s)) return 'x101';
@@ -143,7 +149,7 @@ function upgradeType(marker, target, payload = null) {
   // Модель реактивного: «Реактивний БпЛА» → «Герань-5К5» (карта StrategicaviationT, канал назвав модель).
   // Загальна назва не стирає модель; нова модель заміняє стару. Швидкість — за моделлю, якщо її ще не виміряно.
   if (marker.kind !== 'jet' || kindOf(target) !== 'jet') return;
-  const model = (v) => /5\s?[кk]\s?5|філін/iu.test(v) ? 'geran5k5' : /(герань|geran)[-\s]?5/iu.test(v) ? 'geran5' : null;
+  const model = (v) => /5\s?[кk]\s?5/iu.test(v) ? 'geran5k5' : /(герань|geran)[-\s]?5/iu.test(v) ? 'geran5' : null;
   const next = model(labelType(target));
   if (!next || next === model(String(marker.type || ''))) return;
   // швидкість не міняємо: модель з карти — орієнтир, швидкість рахуємо з повідомлень (користувач 11.12)
@@ -250,7 +256,10 @@ function abroadPoint(p) {
 /** Ключ швидкості: реактивні різняться моделлю (Герань-5, 5К5), решта — як typeKey. */
 function speedKey(marker) {
   const s = String(marker?.type ?? marker?.category ?? '').toLowerCase();
-  if (/5\s?[кk]\s?5|філін/.test(s)) return 'geran5k5';
+  if (/філін|filin/.test(s)) return 'filin';
+  if (/(іскандер|искандер|iskander)[-\s]?[кk](?![а-яіїєa-z])/.test(s)) return 'iskk';
+  if (/калібр|калибр|kalibr/.test(s)) return 'kalibr';
+  if (/5\s?[кk]\s?5/.test(s)) return 'geran5k5';
   if (/(герань|geran)[-\s]?5/.test(s)) return 'geran5';
   return typeKey(marker) !== 'other' ? typeKey(marker) : (marker?.typeKey || 'other');
 }

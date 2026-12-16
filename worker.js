@@ -273,21 +273,23 @@ export class MarkerState extends DurableObject {
   webSocketError() {}
 }
 
+// Хто зараз на мапі: кожна відкрита вкладка тримає вебсокет. Число бачить лише адмін (/api/admin/online);
+// відвідувачам нічого не розсилаємо. Пінг «p» відповідає сам Cloudflare («o») — об'єкт не прокидається.
 export class Presence extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('p', 'o'));
+  }
   async fetch(request) {
     if (new URL(request.url).pathname === '/count') return json({ online: this.online() });
     if (this.ctx.getWebSockets().length >= 2_000) return json({ error: 'too many connections' }, 503);
     const [client, server] = Object.values(new WebSocketPair());
     this.ctx.acceptWebSocket(server);   // hibernation: не жере CPU між подіями
-    this.push();
     return new Response(null, { status: 101, webSocket: client });
   }
-  online() { return this.ctx.getWebSockets().length; }
-  push() {
-    const msg = JSON.stringify({ type: 'online', online: this.online() });
-    for (const ws of this.ctx.getWebSockets()) { try { ws.send(msg); } catch {} }
-  }
-  webSocketMessage(ws) { ws.send(JSON.stringify({ type: 'online', online: this.online() })); }
-  webSocketClose() { this.push(); }
-  webSocketError() { this.push(); }
+  // сокет, що саме закривається, ще в списку — рахуємо лише відкриті
+  online() { return this.ctx.getWebSockets().filter((ws) => ws.readyState === 1).length; }
+  webSocketMessage() {}
+  webSocketClose(ws, code) { try { ws.close(code === 1005 ? 1000 : code, 'bye'); } catch {} }
+  webSocketError(ws) { try { ws.close(1011, 'error'); } catch {} }
 }

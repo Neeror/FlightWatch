@@ -4,7 +4,7 @@
   const TAPS = 5;
   const GAP = 900;              // максимум між тапами, мс
 
-  let taps = 0, timer = 0, bar = null;
+  let taps = 0, timer = 0, bar = null, onlineTimer = 0;
 
   const stored = () => {
     try {
@@ -65,11 +65,18 @@
     live.className = 'fw-online';
     live.textContent = '— онлайн';
     bar.insertBefore(live, bar.querySelector('button'));
-    const set = (n) => { live.textContent = n + ' онлайн'; };
-    document.addEventListener('fw:online', (e) => set(e.detail));
-    if (window.FW?.online != null) set(window.FW.online);
-    fetch('/api/admin/online', { headers: { Authorization: 'Bearer ' + stored()?.token } })
-       .then((r) => r.ok && r.json()).then((d) => d && set(d.online)).catch(() => {});
+    const set = (n) => { live.textContent = n + ' онлайн'; live.title = 'Скільки вкладок з мапою відкрито зараз'; };
+    // число лише для адміна: питаємо сервер раз на 10 с (і одразу, коли вкладку знову відкрили)
+    const poll = () => {
+      if (!bar || document.hidden) return;
+      fetch('/api/admin/online', { headers: { Authorization: 'Bearer ' + stored()?.token } })
+        .then((r) => { if (r.status === 401) { leave(); return null; } return r.ok ? r.json() : null; })
+        .then((d) => d && set(d.online)).catch(() => {});
+    };
+    // перший раз — трохи згодом: власна вкладка ще підключається до лічильника
+    setTimeout(poll, 1500);
+    onlineTimer = setInterval(poll, 10_000);
+    document.addEventListener('visibilitychange', poll);
   }
 
   function leave() {
@@ -77,6 +84,7 @@
     document.body.classList.remove('is-admin');
     bar?.remove();
     bar = null;
+    clearInterval(onlineTimer);
     toast('Вихід з адмінки');
   }
 
